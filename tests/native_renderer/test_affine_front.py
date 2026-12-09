@@ -19,7 +19,7 @@ class AffineFrontTests(unittest.TestCase):
         source=ppu_cost_cuts_patch(affine_memo_patch(source))
         source,header=gpu_alpha_patch(source,header)
         source,header=gpu_layers_patch(source,header)
-        with tempfile.TemporaryDirectory(prefix='native-affine-ppu-',dir=ROOT/'build/native-renderer') as temporary:
+        with tempfile.TemporaryDirectory(prefix='native-affine-ppu-') as temporary:
             folder=Path(temporary);(folder/'ntr').mkdir();(folder/'ntr/ppu.h').write_text(header)
             (folder/'ppu.cpp').write_text(source)
             command=[shutil.which('clang++') or shutil.which('c++'),'-std=c++17','-O2','-g','-D__3DS__',
@@ -33,6 +33,15 @@ class AffineFrontTests(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertIn('7962624 pixels checked',result.stdout)
             self.assertIn('scroll fast path hits=8',result.stdout)
+            # Exercise held publications and a partially written, refused prepare.
+            held = folder / "held"
+            subprocess.run([command[0], "-std=c++17", "-fsanitize=address,undefined",
+                            "-I"+str(folder), "-I"+str(port/"ntr/include"),
+                            "-I"+str(ROOT/"source/native_renderer"),
+                            "-I"+str(ROOT/"source/integrated_native/renderer"),
+                            str(ROOT/"tests/native_renderer/held_affine_map.cpp"), "-o", str(held)], check=True)
+            subprocess.run([str(held)], check=True)
+
 
 
 if __name__=='__main__':unittest.main()

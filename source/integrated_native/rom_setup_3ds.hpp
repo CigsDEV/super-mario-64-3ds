@@ -8,8 +8,10 @@
 #include "dsp_bootstrap.hpp"
 #include "rom_art.hpp"
 #include "packed_assets_3ds.hpp"
-#include "packed_builder.hpp"
 #include "loading_screen_3ds.hpp"
+#if SM64DS_TITLE_LOGO
+#include "title_logo.hpp" // BUILD173: the 3DS logo on the boot loading screen
+#endif
 #include <3ds.h>
 #include <cstdio>
 #include <cstdlib>
@@ -42,12 +44,6 @@ inline bool progress(const rom_bootstrap::Progress& value,void* context) {
     return static_cast<loading_screen::Session*>(context)->update(
         value.phase,value.done,value.total,value.files_done,value.files_total);
 }
-inline bool build_progress(const rom_bootstrap::Progress& value,void* context){
-    auto mapped=value;
-    if(!std::strcmp(value.phase,"extract"))mapped.phase="write-package";
-    else if(!std::strcmp(value.phase,"verify-cache"))mapped.phase="verify-package";
-    return progress(mapped,context);
-}
 inline bool failure(loading_screen::Session& screen,loading_screen::Error kind,const char* detail) {
     // Keep the precise operation/path/result in the log; the on-screen title
     // and recovery hint come from the same system-language dictionary.
@@ -68,91 +64,69 @@ inline void ensure_game_directory(){
         else if(errno!=EEXIST)std::printf("ROM-only setup cannot create %s errno=%d\n",path,errno);
     }
 }
+// Everything derived from the ROM comes from one file made on a computer by the
+// SM64DS extractor: the companion data and the native renderer banks.
+inline constexpr const char* data_path="sdmc:/3ds/sm64ds/data.sm64ds";
 inline bool prepare() {
     timing={};
     ensure_game_directory();
     setup_power::Scope power;
     log_memory("before-art");
     const auto language=loading_screen::detect_language();
-    auto selected=rom_discovery::next("sdmc:/3ds/sm64ds");
-    auto package=packed_assets::next("sdmc:/3ds/sm64ds");
     rom_art::Resources artwork;
     const bool art_ready=artwork.load_embedded();
-    // Always borrow the same owner view, including when it is initially empty.
-    // A later candidate may supply valid artwork after a damaged copy is skipped.
+#if SM64DS_TITLE_LOGO
+    loading_screen::Artwork views=artwork.views();
+    if(art_ready)views.logo=loading_screen::Image{title_logo::loading_pixels(),title_logo::kWidth,title_logo::kHeight};
+    loading_screen::Session screen(&views,language);
+#else
     loading_screen::Session screen(&artwork.views(),language);
+#endif
     std::printf("ROM-only artwork loaded=%u loading_language=%u\n",unsigned(art_ready),unsigned(language));
-    if(selected.found&&!art_ready)std::printf("ROM-only artwork unavailable: %s\n",artwork.error());
-    log_memory("before-ROM");
-    char rejected[384]{};
-    for(;;){
-        if(package.failure!=rom_discovery::Failure::None)
-            return failure(screen,loading_screen::Error::Storage,package.error);
-        if(!package.found&&selected.failure!=rom_discovery::Failure::None)
-            return failure(screen,selected.failure==rom_discovery::Failure::Memory?loading_screen::Error::Memory:loading_screen::Error::Storage,selected.error);
-        if(!package.found&&!selected.found)
-            return failure(screen,selected.nds_files||rejected[0]?loading_screen::Error::RomRevision:loading_screen::Error::RomMissing,
-                rejected[0]?rejected:"No compatible .nds ROM or .sm64ds package in sdmc:/3ds/sm64ds/");
-        rom_bootstrap::Result assets;
-        if(package.found){
-            std::printf("Packed setup started; package=%s schema=%s\n",package.path.c_str(),rom_install_manifest::schema_id);
-            assets=packed_assets::verify(package.path.c_str(),progress,&screen);
-            if(assets.ok&&!packed_assets::mount(package.path.c_str())){
-                return failure(screen,loading_screen::Error::Storage,"Cannot mount verified .sm64ds package");
-            }
-            if(!assets.ok&&assets.error.compare(0,16,"Cancelled during")!=0){
-                std::snprintf(rejected,sizeof(rejected),"%s",assets.error.c_str());
-                std::printf("Packed setup rejected: %s: %s\n",package.path.c_str(),rejected);
-                package=packed_assets::next("sdmc:/3ds/sm64ds",package.path.c_str());continue;
-            }
-        }else{
-            std::printf("ROM-only setup started; ROM=%s schema=%s scratch=%u discovery=.nds\n",
-                selected.path.c_str(),rom_install_manifest::schema_id,unsigned(rom_bootstrap::detail::buffer_bytes));
-            constexpr const char* output="sdmc:/3ds/sm64ds/prepared.sm64ds";
-            assets=packed_builder::ensure(selected.path.c_str(),output,build_progress,&screen);
-            if(assets.ok){
-                if(!packed_assets::mount(output))return failure(screen,loading_screen::Error::Storage,"Cannot mount prepared .sm64ds package");
-                std::printf("ROM preparation format=SM64DSP1 SD_files_written=%u members=%zu output=%s\n",assets.written,packed_assets::count,output);
-            }
-        }
-        if(!assets.ok){
-            if(assets.error.compare(0,16,"Cancelled during")==0){
-                std::puts("ROM-only setup cancelled; ROM and old cache retained; a complete temporary package can resume at next boot");
-                screen.close();return false;
-            }
-            if(assets.error.find("Incorrect ROM size")==0||assets.error.find("Unsupported or damaged ROM")==0){
-                // The complete SHA/CRC check precedes every cache write. Keep trying
-                // later filenames; header checks alone do not establish a valid ROM.
-                std::snprintf(rejected,sizeof(rejected),"%s",assets.error.c_str());
-                std::printf("ROM-only rejected candidate: %s: %s\n",selected.path.c_str(),rejected);
-                selected=rom_discovery::next("sdmc:/3ds/sm64ds",selected.path.c_str());
-                if(selected.found){
-                    screen.stage(loading_screen::translated(language,loading_screen::Label::VerifyRom),screen.state().percent);
-                }
-                continue;
-            }
-            auto kind=loading_screen::Error::Rom;
-            if(assets.error.find("Open ROM")==0)kind=loading_screen::Error::RomMissing;
-            else if(assets.error.find("Insufficient memory")==0)kind=loading_screen::Error::Memory;
-            return failure(screen,kind,assets.error.c_str());
-        }
-        log_memory("after-ROM");
-        if(setenv("SM64DS_ASSET_ROOT",assets.root.c_str(),1)!=0)
-            return failure(screen,loading_screen::Error::Memory,"Could not set the game asset directory");
-        // Firmware is read from this console's own system content when the usual
-        // SD/launcher component is absent. No firmware is shipped or downloaded.
-        screen.stage(loading_screen::Stage::Audio);
-        const auto audio=dsp_bootstrap::ensure();
-        std::printf("ROM-only DSP setup ok=%u prepared=%u source=%s result=%08lx\n",
-            unsigned(audio.ok),unsigned(audio.prepared),audio.source?audio.source:"none",(unsigned long)audio.code);
-        if(!audio.ok)return failure(screen,loading_screen::Error::Audio,audio.error);
-        log_memory("after-DSP");
-        std::printf("ROM-only setup complete; root=%s written=%u reused=%u files=%zu bytes=%llu\n",
-            assets.root.c_str(),assets.written,assets.reused,rom_install_manifest::file_count,
-            (unsigned long long)rom_install_manifest::total_bytes);
-        screen.stage(loading_screen::Stage::Ready);
-        if(!power.completed()){screen.close();return false;}
-        screen.close();return true;
+    log_memory("before-data");
+    struct stat st{};
+    if(::stat(data_path,&st)!=0||!S_ISREG(st.st_mode)){
+        // Older setups left prepared.sm64ds/mario.sm64ds or a ROM here; neither is read any more.
+        const auto older=packed_assets::next("sdmc:/3ds/sm64ds");
+        std::printf("Packed setup: %s missing; other .sm64ds=%s\n",data_path,older.found?older.path.c_str():"none");
+        return failure(screen,older.found?loading_screen::Error::DataOutdated:loading_screen::Error::DataMissing,
+            "No data.sm64ds in sdmc:/3ds/sm64ds/. Make it from your ROM with the SM64DS extractor on a computer.");
     }
+    std::printf("Packed setup started; package=%s schema=%s native_banks=%u bank_set=%s\n",data_path,
+        rom_install_manifest::schema_id,unsigned(native_bank_set::count),native_bank_set::sha256_hex);
+    const auto assets=packed_assets::verify(data_path,progress,&screen);
+    if(!assets.ok){
+        if(assets.error.compare(0,16,"Cancelled during")==0){
+            std::puts("Packed setup cancelled; data.sm64ds retained");screen.close();return false;}
+        auto kind=loading_screen::Error::DataOutdated;
+        if(assets.error.find("Insufficient memory")==0)kind=loading_screen::Error::Memory;
+        else if(assets.error.find("Cannot open")==0||assets.error.find("Cannot read")==0)kind=loading_screen::Error::Storage;
+        std::printf("Packed setup rejected: %s: %s\n",data_path,assets.error.c_str());
+        return failure(screen,kind,assets.error.c_str());
+    }
+    if(!packed_assets::mount(data_path))return failure(screen,loading_screen::Error::Storage,"Cannot mount verified data.sm64ds");
+    log_memory("after-data");
+    if(setenv("SM64DS_ASSET_ROOT",assets.root.c_str(),1)!=0)
+        return failure(screen,loading_screen::Error::Memory,"Could not set the game asset directory");
+    // The renderer banks are served from data.sm64ds. Only an explicit SD
+    // folder (developer env.txt) overrides it; RomFS no longer carries banks.
+    const char* banks=std::getenv("SM64DS_FRESH_NATIVE_ASSETS");
+    if((!banks||std::strncmp(banks,"sdmc:",5))&&setenv("SM64DS_FRESH_NATIVE_ASSETS","s64:/native",1)!=0)
+        return failure(screen,loading_screen::Error::Memory,"Could not set the native bank directory");
+    std::printf("Native banks root=%s indexed=%u\n",std::getenv("SM64DS_FRESH_NATIVE_ASSETS"),unsigned(packed_native::index.count));
+    // Firmware is read from this console's own system content when the usual
+    // SD/launcher component is absent. No firmware is shipped or downloaded.
+    screen.stage(loading_screen::Stage::Audio);
+    const auto audio=dsp_bootstrap::ensure();
+    std::printf("ROM-only DSP setup ok=%u prepared=%u source=%s result=%08lx\n",
+        unsigned(audio.ok),unsigned(audio.prepared),audio.source?audio.source:"none",(unsigned long)audio.code);
+    if(!audio.ok)return failure(screen,loading_screen::Error::Audio,audio.error);
+    log_memory("after-DSP");
+    std::printf("ROM-only setup complete; root=%s written=%u reused=%u files=%zu bytes=%llu\n",
+        assets.root.c_str(),assets.written,assets.reused,rom_install_manifest::file_count,
+        (unsigned long long)rom_install_manifest::total_bytes);
+    screen.stage(loading_screen::Stage::Ready);
+    if(!power.completed()){screen.close();return false;}
+    screen.close();return true;
 }
 }

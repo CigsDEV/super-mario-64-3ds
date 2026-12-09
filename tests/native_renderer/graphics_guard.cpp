@@ -30,6 +30,9 @@ extern "C" void __wrap_func_02055624();
 extern "C" void __wrap_func_020557b4();
 extern "C" void __wrap__ZN3G3X13SetClearColorEtiiib(uint16_t,int,int,int,bool);
 extern "C" void sm64ds_fresh_native_view(const int32_t* p){++views;for(unsigned i=0;i<12;++i)assert(p[i]==int32_t(i+10));}
+// BUILD168: the stereo focus gets NitroSDK's LookAt order (camera, target).
+static const void* focus_camera=nullptr;static const void* focus_target=nullptr;static int focuses=0;
+extern "C" void sm64ds_fresh_native_focus(const int32_t* camera,const int32_t* target){++focuses;focus_camera=camera;focus_target=target;}
 extern "C" void __real__ZN3G3i7LookAt_EPK7Vector3S2_S2_bP9Matrix4x3(const void*,const void*,const void*,bool install,void* destination){
     look_install=install;int32_t values[12];for(unsigned i=0;i<12;++i)values[i]=i+10;
     if(destination)std::memcpy(destination,values,sizeof(values));
@@ -66,10 +69,12 @@ int main(){
     __wrap__ZN3G3i13PerspectiveW_E5Fix12IiES1_S1_S1_S1_S1_bP9Matrix4x3(1,2,3,4,5,6,true,matrix.data());
     assert(last_install&&projections==1);
     enabled=true;std::array<int32_t,13> look{};look[12]=0x12345678;
-    sm64ds_fresh_native_look_at(nullptr,nullptr,nullptr,1,look.data());
+    const int32_t camera[3]{1,2,3},up[3]{0,4096,0},target[3]{4,5,6};
+    sm64ds_fresh_native_look_at(camera,up,target,1,look.data());
     assert(!look_install&&views==1&&look[0]==10&&look[11]==21&&look[12]==0x12345678);
-    sm64ds_fresh_native_look_at(nullptr,nullptr,nullptr,0,nullptr);assert(views==1&&!look_install);
-    enabled=false;sm64ds_fresh_native_look_at(nullptr,nullptr,nullptr,1,look.data());assert(look_install&&views==1);
+    assert(focuses==1&&focus_camera==camera&&focus_target==target);
+    sm64ds_fresh_native_look_at(camera,up,target,0,nullptr);assert(views==1&&!look_install&&focuses==1);
+    enabled=false;sm64ds_fresh_native_look_at(camera,up,target,1,look.data());assert(look_install&&views==1&&focuses==1);
     __wrap_func_02055624();__wrap_func_020557b4();__wrap__ZN3G3X13SetClearColorEtiiib(0,0,0,0,false);
     assert(original_resets==2&&original_clears==1&&native_resets==2&&native_clears==1);
     std::puts("Native graphics guard blocks unknown words without decoding; camera math disables GX writes and preserves full matrix output");

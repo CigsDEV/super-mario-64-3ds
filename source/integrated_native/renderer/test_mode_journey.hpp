@@ -74,7 +74,17 @@ public:
     static constexpr unsigned kHallTime=20*kUpdatesPerSecond;
     static constexpr unsigned kControlTimeout=90*kUpdatesPerSecond;
     static constexpr unsigned kTextEvery=45;                    // A on a waiting text, like a reader (1.5 s)
-    void start(){*this=JourneyRunner{};phase_=Phase::title;}
+    // BUILD167 skip variant (Forge JSKIP): START four times during the
+    // opening, as a player who mashes it: the hint, the confirmation, and two
+    // more during the fade and the load (the BUILD166 crash on the Old 3DS).
+    // The opening's castle report is then not taken (the camera never gets there).
+    static constexpr unsigned kSkipAt=8*kUpdatesPerSecond;
+    static constexpr unsigned kSkipPresses[]={0,8,20,40};
+    static constexpr unsigned kSkipHold=2;
+    void start(bool skip_opening=false){*this=JourneyRunner{};phase_=Phase::title;skip_=skip_opening;castle_done_=skip_opening;}
+    bool skips_opening()const{return skip_;}
+    unsigned skip_presses()const{return skip_presses_;}
+    unsigned expected_reports()const{return kJourneyPhase1Reports-(skip_?1u:0u);}
     // Development (.3dsx): another castle route, at most kMaxRoute points.
     static constexpr unsigned kMaxRoute=16;
     void set_route(const Waypoint* points,unsigned count){
@@ -139,6 +149,11 @@ public:
             if(o.scene!=3&&o.scene!=1){if(age>kOpeningTimeout)c=fail("la intro no termino");break;}
             if(!letter_done_&&age>=3*kUpdatesPerSecond){if(report_now(jLetter,c))letter_done_=true;break;}
             if(!castle_done_&&age>=40*kUpdatesPerSecond){if(report_now(jCastleIntro,c))castle_done_=true;break;}
+            if(skip_&&letter_done_&&age>=kSkipAt){
+                for(unsigned at:kSkipPresses)if(age-kSkipAt>=at&&age-kSkipAt<at+kSkipHold){
+                    c.pad.held|=kStart;if(age-kSkipAt==at)++skip_presses_;
+                }
+            }
             if(o.player&&o.control&&o.level==kCastleLevel&&age>=10*kUpdatesPerSecond){
                 if(!control_since_)control_since_=u;
                 if(u-control_since_>=2*kUpdatesPerSecond){next(Phase::control,u);control_since_=0;break;}
@@ -241,7 +256,7 @@ private:
         prev_x_=px;prev_z_=pz;have_prev_=true;
         const double a=double(stick_&0xffff)*3.14159265358979323846/32768.0;
         c.pad.sx=int(std::lround(std::sin(a)*150.0));c.pad.sy=int(std::lround(std::cos(a)*150.0));
-        if(o.updates<jump_until_)c.pad.held|=kA;
+        if(o.updates<jump_until_)c.pad.held|=kStandardJump;
     }
     JourneyCommand fail(const char* why){failure_=why;phase_=Phase::done;JourneyCommand c;c.inject=true;c.action=JourneyAction::finish;return c;}
     void next(Phase p,unsigned u){phase_=p;phase_since_=u;window_=false;now_since_=0;}
@@ -251,6 +266,7 @@ private:
     bool file_tapped_=false;
     Phase phase_=Phase::idle;
     unsigned menu_since_=0,last_=0,phase_since_=0,select_since_=0,control_since_=0,text_since_=0,now_since_=0,reports_=0,report_=0;
+    bool skip_=false;unsigned skip_presses_=0;
     bool have_last_=false,window_=false,letter_done_=false,castle_done_=false,walking_done_=false,door_done_=false,hall_done_=false;
     bool reported_[kJourneySteps]{};
     unsigned waypoint_=0,jumps_=0,texts_=0,best_at_=0,jump_until_=0;

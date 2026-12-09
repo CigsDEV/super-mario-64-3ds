@@ -1,6 +1,7 @@
 """Execute actual normal-UV shader instructions against a wide-integer oracle."""
 from pathlib import Path
-import math,random,re,subprocess,sys,unittest
+import math,random,re,sys,unittest
+from host_probe import run_probe
 from test_fixed_uv_shader import f24
 ROOT=Path(__file__).resolve().parents[2]
 def kernel():
@@ -49,7 +50,7 @@ class NormalShaderTests(unittest.TestCase):
             dimensions=tuple(8<<rng.randrange(8) for _ in range(4));inherit=i%3
             cases.append((c,n,raw,offset,dimensions,inherit))
         data=''.join(' '.join(map(str,(*c,*d,*o)))+'\n' for c,n,raw,o,d,inherit in cases)
-        lines=subprocess.run([PACKER],input=data,text=True,check=True,stdout=subprocess.PIPE).stdout.splitlines()
+        lines=run_probe(PACKER, data)
         self.assertEqual(len(lines),len(cases));program=kernel()
         for i,((c,n,raw,offset,dimensions,inherit),line) in enumerate(zip(cases,lines)):
             packed=list(map(float,line.split()));self.assertEqual(len(packed),64)

@@ -15,17 +15,19 @@ import tempfile
 import zlib
 
 try:
-    from .audit_models import ROOT, SourceError, span, u32
+    from .audit_models import DECOMP, SourceError, private_output, release_cook, span, u32, verify_evidence
     from .nitro2d import characters, palette, cells
     from .bank import Image, tiled_rgba8
     from .image_bank import Entry, build
     from .particles import catalog_header
+    from .ndsrom import NintendoDSRom
 except ImportError:
-    from audit_models import ROOT, SourceError, span, u32
+    from audit_models import DECOMP, SourceError, private_output, release_cook, span, u32, verify_evidence
     from nitro2d import characters, palette, cells
     from bank import Image, tiled_rgba8
     from image_bank import Entry, build
     from particles import catalog_header
+    from ndsrom import NintendoDSRom
 
 DEFAULT = Path(__file__).with_name('menu2d_profile.json')
 
@@ -77,17 +79,11 @@ def bake_cell(source, colours, parts, reference_colours=True):
 def reviewed_sources(rom, config):
     if config.get('version')!=1 or config.get('bank_id')!=4096 or config.get('cell_bank')!=0 or config.get('overlay')!=7:
         raise SourceError('Unreviewed menu2D profile')
-    vendor=(ROOT/'third_party/sm64ds-3ds/sm64ds-decomp').resolve()
     if not config.get('evidence'):
         raise SourceError('Missing original-source evidence')
-    for proof in config['evidence']:
-        path=(vendor/proof['source']).resolve()
-        if not path.is_relative_to(vendor) or hashlib.sha256(path.read_bytes()).hexdigest()!=proof['sha256']:
-            raise SourceError('Original menu2D source contract changed')
-    colour=config['reference_colour_source'];provider=vendor.parent
-    source=(provider/colour['source']).resolve()
-    if not source.is_relative_to(provider) or hashlib.sha256(source.read_bytes()).hexdigest()!=colour['sha256']:
-        raise SourceError('Reference 2D colour quantization changed')
+    verify_evidence(config['evidence'],'Original menu2D source contract changed')
+    # The quantization rule is cited from the pinned provider (the decomp's parent).
+    verify_evidence([config['reference_colour_source']],'Reference 2D colour quantization changed',DECOMP.parent)
     overlay=rom.loadArm9Overlays([7])[7]
     output=[]
     for kind in ['characters','palette','cells']:
@@ -147,19 +143,20 @@ def cell_catalog_header(report):
     return '\n'.join(lines)
 
 
-def main():
+def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rom',type=Path,required=True);parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--profile',type=Path,default=DEFAULT);parser.add_argument('--preview',action='store_true')
-    args=parser.parse_args();config=json.loads(args.profile.read_text());raw=args.rom.read_bytes()
+    parser.add_argument('--release-cook',action='store_true',help='End-user converter cook: no source-evidence checks or build/ restriction')
+    args=parser.parse_args(argv);config=json.loads(args.profile.read_text());raw=args.rom.read_bytes()
+    if args.release_cook:release_cook()
     if hashlib.sha1(raw).hexdigest()!=config['rom_sha1']:
         parser.error('Expected the reviewed supported ROM')
     output=args.output.resolve()
-    if not output.is_relative_to((ROOT/'build').resolve()) or output.exists():
+    if not private_output(output,args.release_cook) or output.exists():
         parser.error('Use a new private output directory under build/')
-    import ndspy.rom
     try:
-        bank,report,pixels=prepare(reviewed_sources(ndspy.rom.NintendoDSRom(raw),config),config)
+        bank,report,pixels=prepare(reviewed_sources(NintendoDSRom(raw),config),config)
     except (SourceError,KeyError,ValueError,struct.error) as error:
         parser.error(str(error))
     report.update(rom_sha1=config['rom_sha1'],profile_sha256=hashlib.sha256(args.profile.read_bytes()).hexdigest())

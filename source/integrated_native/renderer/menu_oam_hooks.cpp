@@ -148,11 +148,17 @@ void produce(void* destination,const void* source,int x,int y,unsigned priority,
         }
     }
     Screen main;std::uint16_t order;
+    // BUILD159: why a cell was refused (0 drawn, 1 unknown cell, 2 no prepared
+    // bank, 3 unknown OAM owner, 4 no menu route, 5 no view for the engine,
+    // 6 characters not loaded for the engine, 7 capture refused).
+    unsigned reason=0;std::uint32_t wanted=0;
     bool accepted=found&&found->binding&&engine>=0&&menu_oam_presentation(main,order);
+    if(!accepted)reason=!found?1:!found->binding?2:engine<0?3:4;
     const MenuCellBank* binding=found?found->binding:nullptr;
-    if(accepted&&objects.views){const auto* v=assets.view(unsigned(engine));binding=v?&v->cells.bank[found->bank]:nullptr;accepted=binding!=nullptr;}
-    if(accepted){const auto& cell=binding->cell[found->cell];
+    if(accepted&&objects.views){const auto* v=assets.view(unsigned(engine));binding=v?&v->cells.bank[found->bank]:nullptr;accepted=binding!=nullptr;if(!accepted)reason=5;}
+    if(accepted){const auto& cell=binding->cell[found->cell];wanted=cell.character_end;
         accepted=cell.character_end<=character_bound[unsigned(engine)];
+        if(!accepted)reason=6;
         if(accepted){MenuCellEvent event;event.bank=binding;event.cell=found->cell;event.part=std::uint16_t(part);event.slot=std::uint16_t(slot);
             event.screen=engine==0?main:(main==Screen::top?Screen::bottom:Screen::top);
             event.x=x;event.y=y;event.priority=int(priority);event.flip=std::uint32_t(flip);event.mosaic=mosaic!=0;event.affine=affine;
@@ -164,11 +170,23 @@ void produce(void* destination,const void* source,int x,int y,unsigned priority,
                 if(menu_cell_affine_identity(basis))event.affine=-1;
             }
             accepted=capture.part(event)==Error::none;
+            if(!accepted)reason=7;
         }
     }
     if(!accepted)failure();
-    if(trace||(!accepted&&counters.failures<=8))std::printf("Fresh native menu2D source: bank=%u cell=%u part=%u engine=%d slot=%d x=%d y=%d priority=%u flip=%08lx mosaic=%d affine=%d typedCaptured=%u originalOAMEncoded=0\n",
-        found?found->bank:0xffffu,found?unsigned(found->cell):0xffffu,part,engine,slot,x,y,priority,static_cast<unsigned long>(std::uint32_t(flip)),mosaic,affine,unsigned(accepted));
+    // One line per distinct refused cell, so a missing label names itself in
+    // the log without the per-frame flood.
+    bool report=trace;
+    if(!accepted&&!report){
+        static std::array<std::uint32_t,48> seen{};static unsigned seen_count=0;
+        const std::uint32_t key=(std::uint32_t(found?found->bank:15u)<<24)|(std::uint32_t(found?found->cell:0xffffu)<<8)|
+            (std::uint32_t(engine&3)<<4)|reason;
+        bool known=false;for(unsigned i=0;i<seen_count;++i)if(seen[i]==key){known=true;break;}
+        if(!known&&seen_count<seen.size()){seen[seen_count++]=key;report=true;}
+    }
+    if(report)std::printf("Fresh native menu2D source: bank=%u cell=%u part=%u engine=%d slot=%d x=%d y=%d priority=%u flip=%08lx mosaic=%d affine=%d typedCaptured=%u reason=%u characterEnd=%lu bound=%u mode=%d originalOAMEncoded=0\n",
+        found?found->bank:0xffffu,found?unsigned(found->cell):0xffffu,part,engine,slot,x,y,priority,static_cast<unsigned long>(std::uint32_t(flip)),mosaic,affine,unsigned(accepted),
+        reason,static_cast<unsigned long>(wanted),engine>=0?character_bound[unsigned(engine)]:0u,mode);
 }
 }
 void menu_obj_file_loaded(int index,const void* file) noexcept {

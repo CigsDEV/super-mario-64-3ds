@@ -119,6 +119,25 @@ static void uv_significand_precision() {
             assert(domain.low[0]==(value<0?value:0)&&domain.high[0]==(value>0?value:0));
         }
 }
+static void uv_size_pairs() {
+    // Mirror the original pair-by-pair admission at the signed DS UV limits.
+    // The outer and inner dimensions deliberately have different constraints.
+    for(unsigned xbits=0;xbits<=15;++xbits)for(unsigned ybits=0;ybits<=15;++ybits)
+        for(float xlow:{-256.f,-255.99f,-16.f,-2.f,0.f})
+            for(float yhigh:{0.f,1.f,32767.f/1024.f,32.f,256.f}){
+                UvDomain domain;
+                domain.low[0]=xlow;domain.high[1]=yhigh;
+                domain.fractional_bits[0]=xbits;domain.fractional_bits[1]=ybits;
+                const auto pairs=domain.accepted_sizes();
+                for(unsigned w=0;w<8;++w)for(unsigned h=0;h<8;++h){
+                    const unsigned ws=128u<<w,hs=128u<<h;
+                    const bool allowed=(1u<<xbits)<=ws && (1u<<ybits)<=hs &&
+                        xlow*ws>=-32768.f && yhigh*hs<=32767.f;
+                    assert(bool((pairs>>(8*w+h))&1)==allowed);
+                    assert(domain.accepts(8u<<w,8u<<h)==allowed);
+                }
+            }
+}
 static void texture_layout(unsigned w, unsigned h) {
     const auto bytes = std::size_t(w)*h*4;
     std::vector<std::uint8_t> input(bytes), output(bytes+32, 0xca);
@@ -157,6 +176,7 @@ int main() {
                 assert(validate(vertices,3)==(expected?Error::none:Error::invalid_data));}
         }
 
+    uv_size_pairs();
     texture_layout(8,8); texture_layout(16,8); texture_layout(8,32); texture_layout(128,64);
     assert(!texture_dimensions(0,8) && !texture_dimensions(9,8) && !texture_dimensions(2048,8));
     std::puts("native renderer: resource lifetime, ownership, validation and texture layout passed");

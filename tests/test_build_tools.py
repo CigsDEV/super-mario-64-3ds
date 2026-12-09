@@ -1,5 +1,6 @@
 """Portable SDK paths and fail-closed generated linker preparation."""
 from pathlib import Path
+import hashlib
 import os
 import json
 import shlex
@@ -128,6 +129,33 @@ class BuildToolsTests(unittest.TestCase):
                                 text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('verification requires Python assertions', result.stderr)
+
+    def test_converter_backend_bundle_is_self_contained(self):
+        sys.path.insert(0, str(ROOT / 'tools/sm64ds_packer'))
+        import bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            package, manifest = bundle.assemble(Path(tmp) / 'backend')
+            files = {p.relative_to(package).as_posix() for p in package.rglob('*') if p.is_file()}
+            self.assertEqual(files, set(manifest['files']) | {'MANIFEST.json'})
+            for name, row in manifest['files'].items():
+                self.assertEqual(row['sha256'], hashlib.sha256((package / name).read_bytes()).hexdigest(), name)
+                self.assertNotIn(Path(name).suffix, bundle.FORBIDDEN_SUFFIXES)
+            self.assertIn('native/author_catalog.py', files)
+            self.assertIn('native/ndsrom.py', files)
+            self.assertIn('level_sets.py', files)
+            # Stdlib-only, no vendored third-party code (GPL ndspy must never ship).
+            self.assertEqual(manifest['vendored'], {})
+            self.assertFalse([name for name in files if name.startswith('_vendor/')])
+            for name in files:
+                self.assertNotIn(b'ndspy', (package / name).read_bytes().lower(), name)
+            # Release cook from an unrelated cwd in isolated mode, no repository on sys.path.
+            self.assertIn(' ok', bundle.smoke(sys.executable, package))
+            moved = Path(tmp) / 'elsewhere'
+            shutil.copytree(package, moved / 'sm64ds')
+            result = subprocess.run([sys.executable, '-IB', str(moved / 'sm64ds'), '--help'],
+                                    cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('--rom', result.stdout)
 
 
 if __name__ == '__main__':

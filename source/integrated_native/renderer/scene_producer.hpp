@@ -43,6 +43,8 @@ public:
     // Double-buffered capture: the render worker may still read the other frame.
     void set_frame(SceneFrame& frame) noexcept {frame_=&frame;}
     void owner(std::uint64_t identity) noexcept {owner_=identity;}
+    // BUILD182: the current actor's models are skipped (opening brothers).
+    void hide(bool hidden) noexcept {hidden_=hidden;}
     Error projection(const Matrix& native_view_to_clip) noexcept;
     static bool submit(const ModelBindings&,const ::ModelComponents&,
                        const ::Matrix4x3*,const ::Vector3*,void*) noexcept;
@@ -50,6 +52,7 @@ public:
     static bool submit_shadow(const ::ModelComponents&,const ::Matrix4x3*,unsigned shape,void*) noexcept;
 private:
     std::uint64_t owner_=0;
+    bool hidden_=false;
     SceneFrame* frame_;
     ProducerWorkspace& workspace_;
     const std::int16_t* table_;

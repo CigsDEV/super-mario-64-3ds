@@ -10,3 +10,8 @@ recipes and archive converter: SM64DS native port project.
 
 Desktop GUI: Qt / PySide6 Essentials, The Qt Company and contributors.
 Packaging: PyInstaller contributors. Python: Python Software Foundation.
+
+Native renderer bank cook (converter backend sm64ds/native), including its
+Nintendo DS ROM/NARC reader and decompressors (sm64ds/native/ndsrom.py, written
+from the public GBATEK format documentation): SM64DS native port project. It
+runs on the Python standard library only.

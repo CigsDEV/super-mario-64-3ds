@@ -1,4 +1,5 @@
 #include "native_model.hpp"
+#include "captured_frame.hpp"
 #include <cstdlib>
 #include <new>
 #include <type_traits>
@@ -243,30 +244,27 @@ Error NativeModel::draw_prepared(const PreparedPart* instance,std::size_t count,
     }
     return Error::none;
 }
+namespace {
+// The model's resources as captured_frame.hpp validate_parts reads them.
+struct ModelResources {
+    const Citro3DBackend& owner;const Mesh* mesh_handle;const ModelBank::Part* part;const Texture* images;
+    const std::uint32_t* empty_bits;
+    bool empty(unsigned i) const noexcept {return empty_bits[i/32]&(1u<<(i%32));}
+    unsigned mesh(unsigned i) const noexcept {return part[i].mesh;}
+    bool lit_mesh(unsigned m) const noexcept {return owner.lighting_compatible(mesh_handle[m]);}
+    Texture image(unsigned i) const noexcept {return images[i];}
+    bool alive(Texture t) const noexcept {return owner.texture_alive(t);}
+    bool fixed_uv(unsigned m,const FixedUv& uv) const noexcept {return owner.fixed_uv_compatible(mesh_handle[m],uv);}
+    bool normal_uv(unsigned m,const NormalUv& uv) const noexcept {return owner.normal_uv_compatible(mesh_handle[m],uv);}
+};
+}
 Error NativeModel::validate_prepared(const PreparedPart* instance,std::size_t count,LightingPaletteView lighting,bool palette_resolved) const noexcept {
+    return validate_parts_mode(instance,count,lighting,palette_resolved?PartCheck::resolved:PartCheck::full);
+}
+Error NativeModel::validate_parts_mode(const PreparedPart* instance,std::size_t count,const LightingPaletteView& lighting,PartCheck mode) const noexcept {
     if(!owner_||!geometry_ready_||(!owner_->can_upload()&&!owner_->can_draw()))return Error::invalid_phase;
-    if(!instance||count!=parts_)return Error::invalid_data;
-    for(unsigned i=0;i<parts_;++i){
-        if(empty_parts_[i/32]&(1u<<(i%32)))continue;
-        const auto& p=instance[i];
-        if(!p.visible)continue;
-        if(p.lighting!=no_lighting){
-            // BUILD134: a palette whose every state already resolved leaves
-            // one way for resolve_lighting to refuse a part: its index.
-            if(palette_resolved){if(p.lighting>=lighting.state_count)return Error::invalid_data;}
-            else{LightingInput input;
-                const auto error=resolve_lighting(lighting,p.lighting,input);if(error!=Error::none)return error;}
-            if(!owner_->lighting_compatible(mesh_[part_[i].mesh]))return Error::invalid_data;}
-        if(p.material.texture||!finite(p.object_to_clip)||!valid(p.material))return Error::invalid_data;
-        if(p.image!=ModelBank::no_texture&&p.image>=images_)return Error::invalid_data;
-        const auto texture=p.image==ModelBank::no_texture?Texture{}:image_[p.image];
-        if((p.image!=ModelBank::no_texture&&!texture)||!owner_->texture_alive(texture))return Error::stale_handle;
-        if(p.material.uv_mode==UvMode::fixed&&(!texture||!owner_->fixed_uv_compatible(mesh_[part_[i].mesh],p.material.fixed_uv)))
-            return Error::invalid_data;
-        if(p.material.uv_mode==UvMode::normal&&(!texture||!owner_->normal_uv_compatible(mesh_[part_[i].mesh],p.material.normal_uv())))
-            return Error::invalid_data;
-    }
-    return Error::none;
+    ModelResources resources{*owner_,mesh_,part_,image_,empty_parts_.data()};
+    return validate_parts(instance,count,parts_,images_,lighting,mode,resources);
 }
 Error NativeModel::draw_prepared_part(unsigned index,const PreparedPart& part,LightingPaletteView palette) const noexcept {
     // Called only after complete-model validation, while the owner keeps its

@@ -1,8 +1,9 @@
 """Compare native material lowering with independent original integer math."""
 import random
-import subprocess
 import sys
 import unittest
+
+from host_probe import run_probe
 
 
 def word(n):return ((n+(1<<31))&0xffffffff)-(1<<31)
@@ -26,7 +27,7 @@ class MaterialTests(unittest.TestCase):
             trig=tuple(rng.randrange(-32768,32768) for _ in range(2))
             cases.append((*scalars,*extent,*trig))
         text=''.join(' '.join(str(v) for v in case)+'\n' for case in cases)
-        result=subprocess.run([ADAPTER],input=text,text=True,stdout=subprocess.PIPE,check=True).stdout.splitlines()
+        result=run_probe(ADAPTER, text)
         self.assertEqual(len(result),len(cases))
         for i,(case,line) in enumerate(zip(cases,result)):
             self.assertEqual([int(v) for v in line.split()],reference(*case),(i,case))

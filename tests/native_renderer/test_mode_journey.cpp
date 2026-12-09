@@ -45,7 +45,11 @@ void journey(double camera,bool open){
     s.run(r,60*kUpdatesPerSecond);
     assert(s.reports==5&&s.a_presses==a_before_opening); // watched: no A without a waiting text
     // A text that waits for A gets one press every 1.5 s, never every update.
-    s.seen.game.dialogue=true;const unsigned a0=s.a_presses;s.run(r,3*JourneyRunner::kTextEvery);
+    s.seen.game.dialogue=true;const unsigned a0=s.a_presses;
+    for(unsigned i=0;i<3*JourneyRunner::kTextEvery;++i){
+        const auto c=s.step(r);
+        assert(c.pad.held==0||c.pad.held==kA);
+    }
     assert(s.a_presses-a0==3);s.seen.game.dialogue=false;
     // Control at Yoshi's start: report, then the walk along the route.
     s.seen.game.control=true;s.seen.game.x=-1200*4096;s.seen.game.z=6800*4096;
@@ -53,8 +57,13 @@ void journey(double camera,bool open){
     // Lakitu's text interrupts control: the report waits for it to end.
     s.seen.game.control=false;s.seen.game.dialogue=true;s.run(r,2*kUpdatesPerSecond);assert(s.reports==5);
     s.seen.game.control=true;s.seen.game.dialogue=false;
-    s.run(r,4*kUpdatesPerSecond+40);
+    for(unsigned i=0;i<4*kUpdatesPerSecond+40&&r.phase()!=JourneyRunner::Phase::walk;++i)s.step(r);
     assert(r.phase()==JourneyRunner::Phase::walk&&s.reports==6);
+    // Steering takes two samples to establish progress, then waits three
+    // seconds before giving the stationary player a six-update B pulse.
+    for(unsigned i=0;i<3*kUpdatesPerSecond+2;++i)assert(s.step(r).pad.held==0);
+    for(unsigned i=0;i<6;++i)assert(s.step(r).pad.held==kB);
+    assert(s.step(r).pad.held==0&&r.stuck_jumps()==1);
     // Walk: a player whose motion follows the Circle Pad rotated by an
     // unknown camera yaw (here 90 degrees). The steering must reach the end.
     double x=-1200,z=6800;bool door=false;
@@ -85,8 +94,31 @@ void journey(double camera,bool open){
     s.run(r,40*kUpdatesPerSecond);
     assert(s.finished&&!r.failure()&&s.reports==kJourneyPhase1Reports+1);
 }
+// JSKIP (BUILD167): START four times in the opening, 2 updates each,
+// after the letter report; no castle report; Yoshi's control ends the opening.
+void journey_skip(){
+    JourneyRunner r;r.start(true);Sim s;
+    assert(r.skips_opening()&&r.expected_reports()==kJourneyPhase1Reports-1);
+    s.seen.game.scene=1;s.seen.menu=11;s.run(r,JourneyRunner::kTitleSettle+4*kUpdatesPerSecond+40);
+    s.seen.menu=10;s.run(r,30);s.seen.menu=0;s.run(r,4*kUpdatesPerSecond+40);
+    s.seen.menu=6;s.run(r,20);s.seen.menu=0;s.run(r,4*kUpdatesPerSecond+40);
+    s.seen.menu=11;s.run(r,2);assert(r.phase()==JourneyRunner::Phase::opening&&s.reports==3);
+    s.seen.menu=-1;s.seen.game.scene=3;s.seen.game.level=1;s.seen.game.player=true;s.seen.game.control=false;
+    unsigned start_updates=0,edges=0;bool previous=false;
+    for(unsigned i=0;i<20*kUpdatesPerSecond;++i){
+        const bool held=(s.step(r).pad.held&kStart)!=0;
+        start_updates+=held;edges+=held&&!previous;previous=held;
+    }
+    assert(edges==4&&start_updates==4*JourneyRunner::kSkipHold&&r.skip_presses()==4);
+    assert(s.reports==4&&r.report_step().id==std::string_view("intro-carta"));
+    // Nothing more is pressed in the opening, and its castle report never comes.
+    s.run(r,40*kUpdatesPerSecond);assert(s.reports==4&&r.phase()==JourneyRunner::Phase::opening);
+    s.seen.game.control=true;s.seen.game.x=-1200*4096;s.seen.game.z=6800*4096;
+    s.run(r,3*kUpdatesPerSecond);assert(r.phase()==JourneyRunner::Phase::control&&!r.failure());
+}
 }
 int main(){
+    journey_skip();
     const double pi=3.14159265358979323846;
     for(const double camera:{pi,pi/2,0.0,-3*pi/4})journey(camera,false);
     journey(pi,true); // a save with the key: the door opens into the hall

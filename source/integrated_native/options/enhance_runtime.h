@@ -24,6 +24,8 @@ uint32_t filter_input(uint32_t held, uint32_t down, bool& touch_allowed);
 // kind 0 = live diagnostics (320x240), 1 = game-font FPS strip (256x16).
 const uint32_t* overlay_image(unsigned kind, uint32_t& generation, int& width, int& height);
 void acknowledge(unsigned kind, uint32_t generation);
+// 0..255 opacity of the channel's current image (fades without a re-upload).
+uint8_t overlay_opacity(unsigned kind);
 
 // Presentation statistics fed by the worker for the FPS strip.
 void note_present(double frame_ms, double gpu_ms);

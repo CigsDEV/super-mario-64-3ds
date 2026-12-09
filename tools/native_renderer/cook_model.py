@@ -20,11 +20,13 @@ try:
     from .bank import Mesh, Image, Material, Part, build, tiled_rgba8
     from .texture_sequence import prepare as prepare_sequences
     from .textures import decode_texture
+    from .ndsrom import NintendoDSRom, decompress_lz10
 except ImportError:
     from audit_models import ROOT, SourceError, audit_bmd, span, u32, PARAMETERS
     from bank import Mesh, Image, Material, Part, build, tiled_rgba8
     from texture_sequence import prepare as prepare_sequences
     from textures import decode_texture
+    from ndsrom import NintendoDSRom, decompress_lz10
 
 
 class NeedsNativeFeature(SourceError):
@@ -420,16 +422,15 @@ def main():
     parser.add_argument('--animation',action='append',default=[],help='Explicit original BTP path; repeat for shared palette-state closure')
     args=parser.parse_args()
     if not args.output.resolve().is_relative_to((ROOT/'build').resolve()):parser.error('Private resources stay under ignored build/')
-    import ndspy.rom,ndspy.lz10
     rom_data=args.rom.read_bytes()
     if hashlib.sha1(rom_data).hexdigest()!='1367529f2cb23e76ef295cb1727333ae8f0a6cd7':parser.error('Expected supported EU revision 0')
-    rom=ndspy.rom.NintendoDSRom(rom_data);file_id=rom.filenames.idOf(args.model)
+    rom=NintendoDSRom(rom_data);file_id=rom.filenames.idOf(args.model)
     if file_id is None:parser.error('Model path absent from ROM')
     packed=rom.files[file_id]
     if packed.startswith(b'LZ77'):
         if len(packed)<8 or packed[4]!=0x10 or not 0<int.from_bytes(packed[5:8],'little')<=16*1024*1024:
             parser.error('Invalid or oversized compressed model')
-        data=ndspy.lz10.decompress(packed[4:])
+        data=decompress_lz10(packed[4:])
     else:data=packed
     try:
         try:from .animation_profiles import member

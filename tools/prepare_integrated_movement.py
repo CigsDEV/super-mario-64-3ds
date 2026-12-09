@@ -5,6 +5,11 @@ ROOT=Path(__file__).resolve().parents[1]
 def once(text,old,new):
  assert text.count(old)==1,'Movement integration seam changed: '+old[:80]
  return text.replace(old,new,1)
+def enhance_runtime_patch(s):
+ # Also applied by the numbered build to the repository's enhance_runtime.cpp.
+ s='#include "movement/native_motion.hpp"\n'+s
+ s='extern "C" unsigned sm64ds_render60_scene() __attribute__((weak));\n'+s
+ return once(s,'uint32_t filter_input(uint32_t held, uint32_t down, bool& touch_allowed) {','uint32_t filter_input(uint32_t held, uint32_t down, bool& touch_allowed) {\n    held=native_motion::input(held,down);\n    held=native_motion::filter_circle_digital(held,enhance::live().circle_pad_analog.load(std::memory_order_relaxed),sm64ds_render60_scene&&sm64ds_render60_scene()==3,enhance::live().pause_scene.load(std::memory_order_acquire));')
 def prepare(output):
  output=Path(output).resolve()
  assert not output.is_relative_to((ROOT/'third_party').resolve())
@@ -35,10 +40,8 @@ def prepare(output):
  path=output/'port/platform/3ds/game_main.cpp';s=path.read_text();s='#include "movement/native_motion.hpp"\n'+s
  s=once(s,' const uint32_t pause_requests=sm64ds_native_pause_take_requests();',' native_motion::frame(current_scene,updates);\n const uint32_t pause_requests=sm64ds_native_pause_take_requests();')
  path.write_text(s);changed.append(str(path.relative_to(output)))
- path=output/'port/platform/3ds/enhance_runtime.cpp';s=path.read_text();s='#include "movement/native_motion.hpp"\n'+s
- s='extern "C" unsigned sm64ds_render60_scene() __attribute__((weak));\n'+s
- s=once(s,'uint32_t filter_input(uint32_t held, uint32_t down, bool& touch_allowed) {','uint32_t filter_input(uint32_t held, uint32_t down, bool& touch_allowed) {\n    held=native_motion::input(held,down);\n    held=native_motion::filter_circle_digital(held,enhance::live().circle_pad_analog.load(std::memory_order_relaxed),sm64ds_render60_scene&&sm64ds_render60_scene()==3,enhance::live().pause_scene.load(std::memory_order_acquire));')
- path.write_text(s);changed.append(str(path.relative_to(output)))
+ path=output/'port/platform/3ds/enhance_runtime.cpp'
+ path.write_text(enhance_runtime_patch(path.read_text()));changed.append(str(path.relative_to(output)))
  path=output/'port/CMakeLists.txt';s=path.read_text();s+='''
 # One authoritative locomotion owner; DS keeps interactions and special abilities.
 target_sources(smoke_player PRIVATE platform/3ds/movement/native_motion.cpp platform/3ds/movement/ds_world_query.cpp)

@@ -6,6 +6,14 @@ namespace sm64ds::render {
 // Coordinates are signed 8-fraction texel positions at integer output pixels.
 // Pixel identity + generation includes dimensions; change generation whenever
 // that raster's bytes or layout change. Foreground belongs to this frame.
+// BUILD164: one OBJ quad: its screen box and the affine UV rows (normalised
+// atlas coordinates over s,t in 0..1 across the box, material.uv). before:
+// drawn after the map raster, ahead of the text layers and the foreground.
+struct AffineObject {
+    std::int16_t x=0,y=0;std::uint16_t w=0,h=0;
+    std::array<float,6> uv{};
+    bool before=false;
+};
 struct AffineImage {
     const std::uint32_t* pixels=nullptr;
     const std::uint32_t* foreground=nullptr;
@@ -32,6 +40,17 @@ struct AffineImage {
     // layers; a held image (the previous capture's map copied) keeps it, so
     // its uploads are skipped. 0: unknown, always compared.
     std::uint64_t serial=0;
+    // BUILD164: sprites as GPU quads over cells of an OBJ atlas (ds2d::
+    // ObjCellAtlas), drawn back to front; then the planes hold BG pixels only.
+    // Atlas pixels change only by appending cells or with a new epoch
+    // (generation counts both); objects_serial changes with the quads.
+    const AffineObject* objects=nullptr;unsigned object_count=0;
+    const std::uint32_t* atlas=nullptr;unsigned atlas_width=0,atlas_height=0,atlas_epoch=0;
+    std::uint64_t atlas_generation=0,objects_serial=0;
+    // BUILD164: BLDCNT brightness of engine B drawn per plane (-16..16): the
+    // backdrop, map, layers and planes take it; the quads only when OBJ are
+    // first targets (tone_objects). The DS leaves pause icons bright.
+    std::int8_t tone=0;bool tone_objects=false;
 };
 inline bool valid(const AffineImage& image) noexcept {
     return image.pixels&&image.foreground&&image.generation&&

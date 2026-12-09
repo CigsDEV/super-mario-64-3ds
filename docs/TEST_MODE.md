@@ -6,8 +6,10 @@ report per situation to the SD card, so a console run can be analysed on a
 computer afterwards. The dated, per-build record of how it evolved is kept
 in Spanish in [MODO_PRUEBA.md](MODO_PRUEBA.md).
 
-Test-mode figures from Azahar only show that a build boots, advances and
-draws the expected image. Frame times count only from a physical console.
+Run all gameplay tests, screenshots and performance comparisons on the physical
+3DS. The hardware test protocol (round, receiver, test budget and acceptance
+criteria) is a local working record and is not part of the repository.
+Emulator results mentioned in the dated history below are archival.
 
 ## Starting a run
 
@@ -71,9 +73,9 @@ helper thread created at start, then calls `svcExitProcess` after 1.5 s, so
 the HOME Menu returns (`cuelgue-sin-salida.txt` disables that; unverified on
 hardware, Azahar does not deliver HOME). A poll gap above 2 s (sleep mode or
 a suspended process) resets the clocks instead of reporting. GX waits are
-bounded by `--wrap=gxCmdQueueWait`: it waits in 100 ms slices and gives up
-only after 20 slices in which the queue's `curEntry`/`lastEntry` did not
-move, so a long but progressing queue is never cut. The GPU is then marked
+bounded by `--wrap=gxCmdQueueWait`. The worker polls the SDK between short
+sleeps and counts two seconds without a completed command. The timer also
+works if GSP stops delivering events. The GPU is then marked
 unusable (report reason `la GPU no responde`) and the backend stops issuing
 GX work and skips captures; the picture freezes but HOME keeps working.
 Development faults (.3dsx `env.txt`): `SM64DS_DEV_FAULT=hang-render:N` and
@@ -125,6 +127,7 @@ Empty files in `sdmc:/3ds/sm64ds/`, read once at start-up:
 | --- | --- |
 | `sin-recortes.txt` | The BUILD 133 paths of every exact cost cut (same image, slower), to measure the cuts on the same console. |
 | `audio-espera.txt` | The game thread waits for the audio mixer again. |
+| `sin-hud-gpu.txt` | The top in-game HUD stays in engine A's CPU planes (BUILD 164) instead of BUILD 165's GPU quads. |
 | `prueba/ram.txt` | Save the whole process memory in every level. |
 
 Development builds (.3dsx only; a CIA never reads `env.txt`) also accept
@@ -160,3 +163,79 @@ without `sin-recortes.txt`). Process memory is read with
 - `game_runtime.cpp`: input wrappers, the reports and the dumps.
 - In Azahar, `tools/native_renderer/pipeline/verify114.py` chains the boots of
   a tour and `run_tour_level.sh` runs one level.
+
+## Private forge.test runs on Old 3DS
+
+The Forge gameplay build uses the normal native entry, graphics and game loop in
+the receiver's test title. The receiver selects a stage with
+`--stage SM64DS FIRST COUNT STEPS`. FIRST is a zero-based index in
+`test_mode_script.hpp:kTour` (0 is the castle grounds and 5 is Bob-omb).
+COUNT selects consecutive levels. Each level starts in a separate game process
+and uses the original StartFile and character-change routines. STEPS is the
+number of entrance actions to exercise (1–15), or 0 for the complete entrance
+script of 24 actions at the entrance. The Forge tour uses Standard controls
+and a 30 FPS lock. It does not teleport to the optional actor zones.
+`--stage JOURNEY 0 1 0` takes the normal route through the title,
+Adventure, file select and opening. The normal retail save is independent.
+
+The test requires at least `--frames` measured presentation intervals per
+level. It keeps samples in RAM during play and writes each level's files on
+shutdown. `states-NN.csv` records the actual player position, control and pause
+state. With the corrected Standard script, B triggers the jump and the
+simple-jump window records updates in which the game marks the player
+airborne. The Bob-omb and Whomp cases require at least one such update.
+`level-NN.csv` records completed renderer submissions during each
+measured action. The end ticks measure submission cadence and may precede
+physical LCD scanout. A successful test receipt confirms execution and evidence
+collection. Inspect the per-action timing before making a frame-rate claim.
+
+The expanded Forge CSV includes the worker start tick and the nine draw stages.
+The interval before the worker starts and its elapsed time are measured separately.
+Stage timings include scheduling and GPU waits. `gpu_us` belongs to the preceding
+submission. Compare the cumulative bank-load and eviction counters across frames
+to detect resource changes even when detailed bank timing is disabled.
+
+In the Forge reentry build, a level exit saves the current observations and
+relaunches the game. The next boot retries an unreported action once before
+continuing the script. The level summary records the boot number, the action
+that caused the transition, and any actions still missing when the level ends.
+The analyzer excludes the time between boots from its frame statistics.
+
+Use the home and port of the assigned receiver when invoking the multi-console
+Forge CLI. Read the receipt and aggregate timings with
+`python3 tools/native_renderer/pipeline/analyze_forge_gameplay.py RUN_DIRECTORY`.
+
+### BUILD150 private LCD capture
+
+Build with `python3 tools/native_renderer/pipeline/build_forge_visual.py`.
+The result is `dist/build150/SM64DS-BUILD150-Forge-Reentry-Visual.cia`.
+This private full game uses the Forge test title ID and the sealed Reentry RomFS.
+
+| Forge stage | Expected pairs on completion |
+| --- | --- |
+| `VISUAL 0 50 0` | 100. One standing and one holding the left camera arrow at each of the 50 tour entrances. |
+| `VISUAL 5 1 0` | 2. Bob-omb entrance smoke. FIRST and COUNT can select any consecutive tour range. |
+| `JVISUAL 0 1 0` | 9 on the new-file route from the title to the locked castle door. |
+
+Use `--frames 1` for visual stages. The final stage argument is always zero.
+Visual stages check completed pairs and run independently of frame benchmarks.
+Use the regular `SM64DS` and `JOURNEY` stages for the 30-column timings.
+
+In the collected output, `lcd-06-quieto-top.png` is the upper LCD at Bob-omb's
+standing report. Its matching `-bottom.png` is the lower LCD. Level 00 is
+reserved for JOURNEY. `visual.csv` ties each pair to its action, observed
+level, area, character, boot, game update and completed renderer frame.
+`visual-levels.txt` records per-boot counts and the final result for each level.
+A level exit can require reentry or leave an action missing. Inspect the
+completion flag and level result before counting an image pair.
+
+The game drains the worker and GPU under the existing report pause, then reads
+the left-eye upper target (400 × 240) and lower target (320 × 240). It rejects
+a failed submission or an image older than the action window. Both images use
+the same paused render state. PNG encoding rotates portrait BGR8 into upright
+8-bit RGB with lossless level-1 compression. Each read reuses one 288,000-byte
+linear allocation for the pair, plus one scanline and libpng/zlib workspace.
+SD writes and compression pause play in these stages. File sizes and runtime
+depend on the scene and card. The files show the composited targets at the
+sampled entrances and startup milestones. LCD calibration, physical scanout,
+other areas and later story events are outside this capture.

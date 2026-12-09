@@ -1,7 +1,32 @@
 # Changelog
 
-Public betas are published as GitHub releases. Local BUILD numbers identify
-test candidates, not releases or a promise of full-game compatibility.
+Releases are published on GitHub. Local BUILD numbers identify test
+candidates; each release names the BUILD it ships.
+
+## v1.0 — BUILD 185, 2026-12-09
+
+> [!IMPORTANT]
+> **Coming from a beta?** Your old game files do not work with v1.0. Make
+> `data.sm64ds` again from your ROM with [Forge 3DS Converter](https://github.com/EstebanPdN/forge-3ds-converter/releases/latest)
+> 1.5.0 or later and copy it to `SD:/3ds/sm64ds/`. Delete the old
+> `prepared.sm64ds`, `mario.sm64ds`, `build142-data.bin` and `native/` files.
+> Keep `user-test.sav` and `settings.ini`.
+
+- New name: Super Mario 64 3DS, with a new logo on the title screen, the menu
+  and the HOME Menu banner.
+- The game data is one file, `data.sm64ds`, made on your computer. The CIA
+  is now 4.8 MB and no longer prepares the ROM on the console.
+- Each level loads completely when you enter it: no SD card reads while you play.
+- Old 3DS: 30 FPS in the levels tested on the console.
+- New 3DS: 60 FPS, also with the 3D slider on.
+- Stereoscopic 3D goes into the screen, with shadows and Peach's letter at
+  the right depth.
+- The upper HUD and the lower-screen map are drawn by the GPU.
+- START skips the opening; pressing it twice no longer crashes.
+- Levels fade in once they are ready instead of appearing in pieces.
+- The file-select screen shows your stars and NEW files.
+- Objects are drawn up to the screen edge in widescreen.
+- Fixed Mario showing up next to the bridge during the opening.
 
 ## beta-02 — BUILD 148, 2026-11-27
 

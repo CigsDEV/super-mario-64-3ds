@@ -18,6 +18,10 @@ namespace sm64ds::test_mode {
 constexpr std::uint32_t kA=1u<<0,kB=1u<<1,kSelect=1u<<2,kStart=1u<<3,kR=1u<<8,kL=1u<<9,kX=1u<<10,kY=1u<<11,kTouch=1u<<20;
 constexpr unsigned kUpdatesPerSecond=30;  // original game logic cadence
 
+// The tour and journey use Standard buttons (input.mode=0). Stage::CheckInput
+// maps B to jump and A to attack, including Yoshi's tongue.
+constexpr std::uint32_t kStandardJump=kB,kStandardAttack=kA;
+
 struct Tap {std::uint32_t keys=0;std::uint8_t at=0,length=0,every=0;}; // every=0: once
 // pause: the game's pause menu is expected to take control away; the step
 // clock keeps running and START closes the menu (A and B do not).
@@ -48,24 +52,24 @@ inline constexpr Step kScript[]={
     {"correr","correr",66,0,0,100,0,0,0,0,{},{},50,true,"Corriendo"},
     {"correr-curva","correr en curva",90,0,0,100,0,0,0,72,{},{},75,true,"Corriendo en circulo"},
     {"correr-camara","correr y camara",75,0,0,100,0,0,2,0,{},{},60,true,"Corriendo y girando la camara"},
-    {"salto","salto",45,0,0,0,0,0,0,0,{kA,0,6,0},{},12,true,"Saltando (en el aire)"},
-    {"triple-salto","triple salto",90,0,0,100,0,0,0,0,{kA,20,4,20},{},68,true,"Triple salto corriendo"},
-    {"golpes","golpes",60,0,0,0,0,0,0,0,{kB,0,3,9},{},22,true,"Golpes con B"},
-    {"golpe-carrera","golpe corriendo",50,0,0,100,0,0,0,0,{kB,25,3,0},{},32,true,"Golpe en carrera (B corriendo)"},
-    {"salto-largo","salto largo",60,0,0,100,0,0,0,0,{kR,24,6,0},{kA,26,4,0},34,true,"Salto largo (R+A corriendo)"},
-    {"voltereta","voltereta",50,kR,0,0,0,0,0,0,{kA,15,4,0},{},24,true,"Voltereta hacia atras (R+A)"},
+    {"salto","salto",45,0,0,0,0,0,0,0,{kStandardJump,0,6,0},{},12,true,"Saltando (en el aire)"},
+    {"triple-salto","triple salto",90,0,0,100,0,0,0,0,{kStandardJump,20,4,20},{},68,true,"Triple salto corriendo"},
+    {"golpes","golpes",60,0,0,0,0,0,0,0,{kStandardAttack,0,3,9},{},22,true,"Golpes con A"},
+    {"golpe-carrera","golpe corriendo",50,0,0,100,0,0,0,0,{kStandardAttack,25,3,0},{},32,true,"Golpe en carrera (A corriendo)"},
+    {"salto-largo","salto largo",60,0,0,100,0,0,0,0,{kR,24,6,0},{kStandardJump,26,4,0},34,true,"Salto largo (R+B corriendo)"},
+    {"voltereta","voltereta",50,kR,0,0,0,0,0,0,{kStandardJump,15,4,0},{},24,true,"Voltereta hacia atras (R+B)"},
     {"pausa","pausa",90,0,0,0,0,0,0,0,{kStart,0,3,0},{kStart,60,3,0},40,true,"Menu de pausa (START)",StepKind::pause},
-    {"golpe-suelo","golpe al suelo",60,0,0,0,0,0,0,0,{kA,0,5,0},{kR,14,4,0},22,true,"Golpe al suelo (A y R en el aire)"},
+    {"golpe-suelo","golpe al suelo",60,0,0,0,0,0,0,0,{kStandardJump,0,5,0},{kR,14,4,0},22,true,"Golpe al suelo (B y R en el aire)"},
     {"girar-sitio","girar en el sitio",75,0,0,60,0,0,0,30,{},{},60,true,"Girando sobre si mismo"},
     {"camara-l","camara detras",45,0,0,0,0,0,0,0,{kL,0,4,0},{},15,false,"Camara detras del personaje (L)"},
     {"camara-cstick","camara c-stick",75,0,0,0,100,0,0,0,{},{},60,false,"Camara con C-Stick (solo New 3DS)"},
     {"correr-atras","correr hacia la camara",66,0,0,-100,0,0,0,0,{},{},50,true,"Corriendo hacia la camara"},
     {"quieto-final","quieto final",105,0,0,0,0,0,0,0,{},{},90,true,"Quieto al final"},
-    // BUILD131: more of the move set (R is crouch; R+B while running slides).
+    // BUILD131: more of the move set (R is crouch; R+A while running slides).
     {"agachado","agachado",50,kR,0,0,0,0,0,0,{},{},32,true,"Agachado (R)"},
     {"gatear","gatear",70,kR,0,45,0,0,0,0,{},{},52,true,"Gateando (R y adelante)"},
-    {"barrido","barrido",60,0,0,100,0,0,0,0,{kR,24,10,0},{kB,27,3,0},36,true,"Barrido (R+B corriendo)"},
-    {"patada-salto","patada en salto",50,0,0,0,0,0,0,0,{kA,0,5,0},{kB,10,3,0},16,true,"Patada en el aire (A y B)"},
+    {"barrido","barrido",60,0,0,100,0,0,0,0,{kR,24,10,0},{kStandardAttack,27,3,0},36,true,"Barrido (R+A corriendo)"},
+    {"patada-salto","patada en salto",50,0,0,0,0,0,0,0,{kStandardJump,0,5,0},{kStandardAttack,10,3,0},16,true,"Patada en el aire (B y luego A)"},
     // Zone spots: the first step of each zone goes to its spot (home), the
     // other two stay there. A level with fewer spots skips the rest.
 #define SM64DS_TEST_ZONE(n) \

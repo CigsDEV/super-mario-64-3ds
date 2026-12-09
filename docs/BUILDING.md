@@ -7,8 +7,8 @@ viewer/runtime targets remain separate and are described in the dated
 ## 1. Clone and run the portable checks
 
 ```sh
-git clone --recurse-submodules https://github.com/EstebanPdN/sm64ds-3ds.git
-cd sm64ds-3ds
+git clone --recurse-submodules https://github.com/EstebanPdN/super-mario-64-3ds.git
+cd super-mario-64-3ds
 python3 scripts/check-repository.py
 cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/host --parallel 4

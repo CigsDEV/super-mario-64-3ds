@@ -57,9 +57,9 @@ def prepare(output):
         ' // Leave per-input SD logging off unless explicitly requested.')
     tree.write_text(name,text)
     name='port/platform/3ds/game_main.cpp';text=tree.read_text(name)
-    text=once(text,' if(native_diagnostics::enabled() && current_scene==1 && frame>=900 && frame<1800){',
+    text=once(text,' if(native_diagnostics::enabled() && current_scene==1 && frame>=900 && frame<1800 && frame%60==0){',
         ' static bool title_capture_checked=false;\n'
-        ' if(!title_capture_checked && native_diagnostics::enabled() && current_scene==1 && frame>=900 && frame<1800){\n'
+        ' if(!title_capture_checked && native_diagnostics::enabled() && current_scene==1 && frame>=900 && frame<1800 && frame%60==0){\n'
         '  title_capture_checked=true;')
     tree.write_text(name,text)
     tree.commit()

@@ -2,6 +2,7 @@
 #include "model_components_hooks.hpp"
 #include "game_lighting.hpp"
 #include <cstring>
+#include <cstdio>
 namespace sm64ds::render::game_hooks {
 namespace {
 struct Image {const void* descriptor=nullptr;const ModelBindings* binding=nullptr;const ImageBinding* image=nullptr;};
@@ -50,6 +51,7 @@ void __real_func_ov007_020b22e0(void*,void*,int);
 int __real_func_ov007_020c1620(void*);
 void __real_func_ov007_020c421c(void*);
 void __real_func_ov007_020ca5f0(void*,void*,const std::int32_t*,int,int);
+void __real_func_ov007_020b413c(void*,int);
 void func_ov007_020c3abc(std::int32_t*,int,int,int);
 extern std::int32_t data_ov007_0210325c;
 }
@@ -60,7 +62,31 @@ template<class T>T field(const void* object,std::size_t offset) noexcept {T valu
 std::int32_t word(std::uint32_t bits) noexcept {std::int32_t v;std::memcpy(&v,&bits,4);return v;}
 std::int32_t add(std::int32_t a,std::int32_t b) noexcept {return word(std::uint32_t(a)+std::uint32_t(b));}
 std::int32_t rounded(std::int32_t a,std::int32_t b) noexcept {return word(std::uint32_t(std::uint64_t(std::int64_t(a)*b+2048)>>12));}
-bool failed(const char* issue,std::uint32_t detail=0) noexcept {counters.last_issue=issue;counters.last_detail=detail;return false;}
+bool failed(const char* issue,std::uint32_t detail=0) noexcept {
+    counters.last_issue=issue;counters.last_detail=detail;
+    // BUILD159: name each distinct refusal once in the log (string literals,
+    // so the pointer identifies the issue). A sprite that is never drawn used
+    // to leave no trace outside the verbose statistics.
+    static std::array<const char*,16> seen{};static unsigned seen_count=0;
+    bool known=false;for(unsigned i=0;i<seen_count;++i)if(seen[i]==issue){known=true;break;}
+    if(!known&&seen_count<seen.size()){seen[seen_count++]=issue;
+        std::printf("Native menu sprite refused: %s detail=%08lx\n",issue,static_cast<unsigned long>(detail));}
+    return false;
+}
+// BUILD159: 020b413c draws a file button's label (star, three digits or NEW)
+// as children of the button. It multiplies the button's transform straight
+// into the DS matrix stack (c42f8), which no native sprite ever saw, so the
+// labels were placed with their button-relative offset alone and were never
+// visible (GitHub issue 5). The wrapper below publishes that transform.
+bool label_parent=false;game::Affine label_matrix;
+// c42f8: rotation and translation first, then the object's scale.
+game::Affine object_matrix(const void* object) noexcept {
+    auto base=game::unit_affine();
+    func_ov007_020c3abc(base.value,field<std::uint16_t>(object,0x34),field<std::uint16_t>(object,0x36),field<std::uint16_t>(object,0x38));
+    for(unsigned i=0;i<3;++i)base.value[9+i]=add(field<std::int32_t>(object,0x14+i*4),field<std::int32_t>(object,0x28+i*4));
+    auto scale=game::unit_affine();scale.value[0]=field<std::int32_t>(object,0x3c);scale.value[4]=field<std::int32_t>(object,0x40);
+    return game::compose(scale,base);
+}
 Image* image_for(const void* descriptor) noexcept {
     // Descriptors are eleven load-time objects in the reviewed menu. Keep the
     // lookup bounded; no pixel comparison, asset decoding or allocations.
@@ -166,11 +192,9 @@ void produce(const void* object) noexcept {
     // c4684 returns immediately for alpha0; skip its otherwise unused rotation
     // and affine composition when both main and shadow produce no geometry.
     if(!(unsigned(opacity)&255u)&&(!(flags&4)||!(unsigned(shadow>0?shadow:0)&255u)))return;
-    auto base=game::unit_affine();
-    func_ov007_020c3abc(base.value,field<std::uint16_t>(object,0x34),field<std::uint16_t>(object,0x36),field<std::uint16_t>(object,0x38));
-    for(unsigned i=0;i<3;++i)base.value[9+i]=add(field<std::int32_t>(object,0x14+i*4),field<std::int32_t>(object,0x28+i*4));
-    auto scale=game::unit_affine();scale.value[0]=field<std::int32_t>(object,0x3c);scale.value[4]=field<std::int32_t>(object,0x40);
-    base=game::compose(scale,base);
+    auto base=object_matrix(object);
+    if(label_parent)base=game::compose(base,label_matrix);
+    auto scale=game::unit_affine();
     const std::int16_t zero[3]={};bool okay=draw(object,base,field<std::uint16_t>(object,0x44),unsigned(opacity)&255u,field<std::uint8_t>(object,0x4e),flags,zero);
     if(okay&&(flags&4)){
         scale.value[0]=field<std::int32_t>(object,0x74);scale.value[4]=field<std::int32_t>(object,0x78);
@@ -198,6 +222,16 @@ extern "C" void __wrap_func_ov007_020c421c(void* object){
     const auto clock=sm64ds::render::game_hooks::clock_source;const auto start=clock?clock():0;
     sm64ds::render::game_hooks::produce(object);
     if(clock)sm64ds::render::game_hooks::counters.capture_ticks+=clock()-start;
+}
+extern "C" void __wrap_func_ov007_020b413c(void* self,int value){
+    using namespace sm64ds::render::game_hooks;
+    const void* button=self?field<const void*>(self,4):nullptr;
+    if(!native_active()||!button){__real_func_ov007_020b413c(self,value);return;}
+    // The original keeps choosing the digits and placing each child; its
+    // children reach produce() through c4128 -> c421c with this parent.
+    label_matrix=object_matrix(button);label_parent=true;
+    __real_func_ov007_020b413c(self,value);
+    label_parent=false;
 }
 extern "C" void __wrap_func_ov007_020ca5f0(void* object,void* style,const std::int32_t* translation,int depth_scale,int textured){
     using namespace sm64ds::render::game_hooks;

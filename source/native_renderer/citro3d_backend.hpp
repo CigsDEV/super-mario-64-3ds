@@ -79,6 +79,9 @@ public:
                              std::uint32_t candidates=~0u) noexcept;
     // Changed immutable map only: power-of-two ARGB raster, nearest sampled.
     Error upload_map_image(const std::uint32_t*,unsigned width,unsigned height,Texture&) noexcept;
+    // BUILD165: rows y0..y1 (multiples of 8) of an image already uploaded
+    // whole by upload_map_image with the same size (an atlas's new cells).
+    Error upload_map_rows(const std::uint32_t*,unsigned width,unsigned height,unsigned y0,unsigned y1,Texture&) noexcept;
     // Render-to-texture allocations/explicit destruction occur between frames.
     // SDK1.7.1 forbids RenderTargetDelete while a frame is open. retire() is
     // allowed while queued; the next begin() deletes these outside that frame.
@@ -145,6 +148,18 @@ public:
     // previous image's swap reached the screen, checked at the end of the
     // CPU work instead of at begin() (where the wait would idle the core).
     void set_late_fence(bool value) noexcept {late_fence_=value;}
+    // BUILD176 (New 3DS): run the GX queue from the first cleared pass, so
+    // the GPU draws while the CPU still builds the rest of the image. citro3d
+    // only starts it at FrameEnd: CPU and GPU time added up (17-19 ms per
+    // image with the 3D on, more than one 16.7 ms refresh).
+    void set_early_kick(bool value) noexcept {early_kick_=value;}
+    // BUILD179: GPU time of every command list of an image, from the GSP's
+    // completion events (P3D), summed per labelled part of the image (scene
+    // per eye, shadows, map, planes, composition per LCD) and logged every
+    // 300 images. SM64DS_GPU_PASSES=1. A label splits the command list there
+    // (only while profiling and only with room left in the GX queue).
+    void profile_label(const char* label) noexcept;
+    bool profiling() const noexcept {return profile_;}
     // BUILD137: priority the render worker takes while citro3d holds libctru's
     // GX queue lock (FrameBegin/FrameEnd). The 0x1A GSP event thread needs that
     // lock for every GX completion; on the Old 3DS the worker runs below the
@@ -180,9 +195,17 @@ public:
     std::size_t describe_textures(TextureInfo* out,std::size_t capacity) const noexcept;
     struct MeshTotals {unsigned meshes=0,batches=0;std::size_t bytes=0,indices=0;};
     MeshTotals describe_meshes() const noexcept;
-    void stereo_eye(float eye) noexcept {eye_=eye;}
+    // BUILD168 stereo for the following passes (set between passes only; a
+    // pass restarts the matrix cache). gain: horizontal NDC shift of this eye
+    // at infinite depth, +left (clip row 1 points to the LCD's left edge).
+    // screen_w: clip w of the zero-parallax plane; unit_w: clip w per view
+    // unit, used to keep the camera-centred skybox at infinity. gain 0 = off.
+    void stereo(float gain,float screen_w,float unit_w) noexcept {stereo_gain_=gain;stereo_screen_w_=screen_w;stereo_unit_w_=unit_w;}
+    float stereo_gain() const noexcept {return stereo_gain_;}
 private:
-    float eye_=0;
+    // Units built from the BUILD148 checkout still see the old layout: this
+    // keeps the old eye_ slot; the other stereo fields close the class.
+    float stereo_gain_=0;
     void upload_matrix(unsigned location,const Matrix&) noexcept;
     FrameCapture capture_{};
     struct MeshResource {
@@ -233,7 +256,20 @@ private:
     int grey_switch_=-1;
     LightingCache lighting_cache_{};
     bool lighting_valid_=false,lighting_enabled_=false;
-    bool ready_ = false, timings_ = false, present_fence_ = true, late_fence_ = false;
+    bool ready_ = false, timings_ = false, present_fence_ = true, late_fence_ = false, early_kick_ = false, kicked_ = false;
+    std::uint64_t kick_tick_ = 0; float kick_gpu_ms_ = 0.f; // BUILD176
+    // BUILD179 GPU pass profile (see profile_label).
+    struct ProfileList {const char* label;std::uint64_t submit;std::uint32_t draws,triangles;std::uint16_t w,h;};
+    struct ProfileSum {const char* label;std::uint16_t w,h,k;double sum,max;std::uint64_t draws,triangles;unsigned n;};
+    static constexpr unsigned kProfileLists=24;
+    ProfileList profile_list_[kProfileLists]{};ProfileSum profile_sum_[kProfileLists]{};
+    unsigned profile_count_=0,profile_sums_=0,profile_images_=0,profile_skipped_=0;std::uint32_t profile_base_=0;
+    const char* profile_label_="start";std::uint16_t profile_w_=0,profile_h_=0;
+    std::uint64_t profile_run_=0,profile_draws_=0,profile_triangles_=0;
+    double profile_busy_=0,profile_busy_max_=0,profile_wait_=0,profile_copies_=0;
+    bool profile_=false,profile_valid_=false,partial_clear_=true; // BUILD180
+    void profile_push() noexcept;
+    void profile_collect() noexcept;
     int lock_priority_=-1;
     bool program_cache_valid_=true;
     bool retirements_ = false;
@@ -285,5 +321,6 @@ private:
     void account(std::size_t bytes,bool vram=false) noexcept;
     Error draw_impl(Mesh,const Material&,const Matrix&,std::size_t,std::size_t,const LightingInput*,const BatchSpan*) noexcept;
     Error upload_mesh(const MeshBytes&,const UvDomain&,Mesh& output,const MeshGroups* groups=nullptr,unsigned group=0) noexcept;
+    float stereo_screen_w_=0,stereo_unit_w_=0; // BUILD168 (appended: see stereo_gain_)
 };
 }

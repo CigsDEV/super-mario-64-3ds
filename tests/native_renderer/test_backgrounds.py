@@ -18,9 +18,9 @@ def container(records):
     return struct.pack('<4sHHIHH',b'NCSC',0xfeff,0x101,16+len(body),16,len(records))+body
 
 
-# Archive-member resolution decodes NARC/LZ10 through ndspy, a pinned build
-# dependency (docs/BUILDING.md). Without it those two cases are reported as
-# skipped; the authored tile, palette and atlas contracts still run.
+# Archive-member resolution decodes NARC/LZ10 with the stdlib ndsrom.py. The
+# NARC-range case builds its fixture archives with ndspy (developer venv only,
+# docs/BUILDING.md) and is reported as skipped without it.
 HAS_NDSPY=importlib.util.find_spec('ndspy') is not None
 
 
@@ -139,7 +139,6 @@ class MembersTests(unittest.TestCase):
         return types.SimpleNamespace(files=[data],filenames=types.SimpleNamespace(idOf=lookup.get),
             arm9RamAddress=0x02004000,arm9=b'',loadArm9Overlays=lambda ids:{0:types.SimpleNamespace(ramAddress=0x020bd4b8,data=names),7:types.SimpleNamespace(ramAddress=0x020d7584,data=menu)})
 
-    @unittest.skipUnless(HAS_NDSPY,'ndspy is not installed')
     def test_explicit_direct_member_and_compression_contract(self):
         rom=self.rom(0,b'abc');member=menu_member(rom,0x26)
         self.assertEqual((member.handle,member.path,member.data),(0,'asset.bin',b'abc'))

@@ -8,15 +8,17 @@ import struct
 import tempfile
 import zlib
 try:
-    from .audit_models import ROOT,SourceError,span,u32
+    from .audit_models import SourceError,private_output,release_cook,span,u32,verify_evidence
     from .nitro2d import tilemap
     from .source_members import menu_member
     from .bank import Mesh,Image,Material,Part,build,tiled_rgba8
+    from .ndsrom import NintendoDSRom
 except ImportError:
-    from audit_models import ROOT,SourceError,span,u32
+    from audit_models import SourceError,private_output,release_cook,span,u32,verify_evidence
     from nitro2d import tilemap
     from source_members import menu_member
     from bank import Mesh,Image,Material,Part,build,tiled_rgba8
+    from ndsrom import NintendoDSRom
 
 
 def tile_rgba(characters,colours,entry,eight_bit=False):
@@ -134,22 +136,19 @@ def prepare_variants(screens,characters,colours,source_sha256,eight_bit=False,pa
     return native,dict(width=first.width*8,height=first.height*8,variants=len(screens),meshes=len(meshes),parts=len(parts),visible_tiles=[len(p) for p in all_placements],unique_tiles=len(tiles),atlas_width=width,atlas_height=height,atlas_bytes=len(atlas),geometry_allocation_bytes=geometry,native_gpu_payload=len(atlas)+geometry,full_bitmap_payload=len(previews[0])*len(screens),bounds=bounds,nearest_bias_texels=1/64,native_sha256=hashlib.sha256(native).hexdigest()),tuple(previews),bytes(atlas)
 
 
-def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--rom',type=Path,required=True);parser.add_argument('--output',type=Path,required=True);parser.add_argument('--preview',action='store_true');parser.add_argument('--variants',action='store_true',help='Prepare the reviewed original palette-state variants and live producer binding');parser.add_argument('--profile',type=Path,default=Path(__file__).with_name('background_profiles.json'));args=parser.parse_args()
+def main(argv=None):
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--release-cook',action='store_true',help='End-user converter cook: no source-evidence checks or build/ restriction');parser.add_argument('--rom',type=Path,required=True);parser.add_argument('--output',type=Path,required=True);parser.add_argument('--preview',action='store_true');parser.add_argument('--variants',action='store_true',help='Prepare the reviewed original palette-state variants and live producer binding');parser.add_argument('--profile',type=Path,default=Path(__file__).with_name('background_profiles.json'));args=parser.parse_args(argv)
+    if args.release_cook:release_cook()
     config=json.loads(args.profile.read_text())
     if config.get('version')!=1 or config.get('bank_id')!=5001 or config.get('cell_resource')!=1 or not config.get('evidence'):
         parser.error('Expected reviewed native background profile')
     raw=args.rom.read_bytes()
     if hashlib.sha1(raw).hexdigest()!=config['rom_sha1']:parser.error('Expected reviewed supported ROM')
-    vendor=(ROOT/'third_party/sm64ds-3ds/sm64ds-decomp').resolve()
-    for proof in config['evidence']:
-        source=(vendor/proof['source']).resolve()
-        if not source.is_relative_to(vendor) or hashlib.sha256(source.read_bytes()).hexdigest()!=proof['sha256']:
-            parser.error('Reviewed background source contract changed')
+    try:verify_evidence(config['evidence'],'Reviewed background source contract changed')
+    except SourceError as error:parser.error(str(error))
     out=args.output.resolve()
-    if not out.is_relative_to((ROOT/'build').resolve()) or out.exists():parser.error('Use a new private output directory under build/')
-    import ndspy.rom
-    rom=ndspy.rom.NintendoDSRom(raw);overlay=rom.loadArm9Overlays([7])[7]
+    if not private_output(out,args.release_cook) or out.exists():parser.error('Use a new private output directory under build/')
+    rom=NintendoDSRom(raw);overlay=rom.loadArm9Overlays([7])[7]
     # Explicit reviewed MAIN BG3/English layout1. Source callbacks still need
     # to preserve dynamic map cropping/palette changes before game admission.
     char=menu_member(rom,config['characters']['index'],decompress=True);pal=menu_member(rom,config['palette']['index'])

@@ -39,6 +39,11 @@ def optimize_inactive_alpha(text):
 def affine_alpha_source(text):
     return optimize_inactive_alpha(text)+'\n'+(ROOT/'source/integrated_native/affine_alpha_objects.inc').read_text()
 
+KUPPA_PROCESSOR='extern "C" void ProcessKuppaScript(void)\n{\n    unsigned char* s = data_0209fc48;'
+KUPPA_PROCESSOR_SKIP=('#if defined(SM64DS_PLATFORM_PC) && defined(__3DS__)\nextern "C" bool sm64ds_intro_skip_script(void);\n#endif\n'
+    'extern "C" void ProcessKuppaScript(void)\n{\n#if defined(SM64DS_PLATFORM_PC) && defined(__3DS__)\n'
+    '    if (sm64ds_intro_skip_script())\n        return;\n#endif\n    unsigned char* s = data_0209fc48;')
+
 def prepare(vendor,output,lock,rom_manifest=None):
     output.mkdir(parents=True,exist_ok=True)
     for name,expected in lock['vendored_files_sha256'].items():
@@ -333,7 +338,16 @@ extern "C" void* __wrap_func_02043fdc(void* list){
         '    RunKuppaScript(&data_020890a0);\n#if defined(SM64DS_PLATFORM_PC) && defined(__3DS__)\n    sm64ds_intro_skip_begin();\n#endif')
     intro_path.write_text(intro)
     option_names.append('src/StartIntroCutscene.c')
+    # The opening skip tears the opening down where its own ending does: at
+    # the top of the script processor, once the screens are black and its
+    # music has faded (intro_skip.cpp), never from the input poll.
+    # The port compiles its adapter of the processor (port/unmatched/
+    # player_script.cpp), not the decomp's src/ProcessKuppaScript.cpp.
+    kuppa_path=output/'port/unmatched/player_script.cpp'
+    kuppa=once(kuppa_path.read_text(),KUPPA_PROCESSOR,KUPPA_PROCESSOR_SKIP)
+    kuppa_path.write_text(kuppa)
     changed.extend('sm64ds-decomp/'+str(n) for n in camera_names+option_names)
+    changed.append('port/unmatched/player_script.cpp')
     path=output/'port/CMakeLists.txt';text=path.read_text()
     text=once(text,'target_sources(smoke_player PRIVATE platform/3ds/cstick_camera.cpp)',
         'target_sources(smoke_player PRIVATE platform/3ds/cstick_camera.cpp platform/3ds/native_pause_menu.cpp)')

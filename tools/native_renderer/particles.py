@@ -16,17 +16,19 @@ import struct
 import tempfile
 
 try:
-    from .audit_models import ROOT,SourceError,span,u32
+    from .audit_models import ROOT,SourceError,private_output,release_cook,span,u32,verify_evidence
     from .bank import Image,tiled_rgba8
     from .image_bank import Entry,build
     from .textures import decode_texture
     from .texture_sequence import string
+    from .ndsrom import NintendoDSRom,decompress_code
 except ImportError:
-    from audit_models import ROOT,SourceError,span,u32
+    from audit_models import ROOT,SourceError,private_output,release_cook,span,u32,verify_evidence
     from bank import Image,tiled_rgba8
     from image_bank import Entry,build
     from textures import decode_texture
     from texture_sequence import string
+    from ndsrom import NintendoDSRom,decompress_code
 
 DEFAULT=Path(__file__).with_name('particle_profiles.json')
 
@@ -108,19 +110,14 @@ def prepare(data,name):
 def reviewed_sources(rom,path=DEFAULT):
     config=json.loads(Path(path).read_text())
     if config.get('version')!=1 or not isinstance(config.get('packs'),list):raise SourceError('Particle profile schema')
-    vendor=(ROOT/'third_party/sm64ds-3ds/sm64ds-decomp').resolve()
-    import ndspy.codeCompression
-    arm9=ndspy.codeCompression.decompress(rom.arm9)
+    arm9=decompress_code(rom.arm9)
     result=[];seen=set()
     for row in config['packs']:
         identity=row['bank_id']
         if not isinstance(identity,int) or not 0<=identity<=65535 or identity in seen or not row.get('evidence'):
             raise SourceError('Particle profile identity/evidence')
         seen.add(identity)
-        for proof in row['evidence']:
-            source=(vendor/proof['source']).resolve()
-            if not source.is_relative_to(vendor) or hashlib.sha256(source.read_bytes()).hexdigest()!=proof['sha256']:
-                raise SourceError('Particle original source evidence changed')
+        verify_evidence(row['evidence'],'Particle original source evidence changed')
         if row['kind']=='arm9':
             address=row['address'];at=address-rom.arm9RamAddress
             header=span(arm9,at,32);size=u32(header,24)+u32(header,20)
@@ -156,21 +153,22 @@ def catalog_header(reports):
     return '\n'.join(rows)
 
 
-def main():
+def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rom',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--profiles',type=Path,default=DEFAULT)
-    args=parser.parse_args()
+    parser.add_argument('--release-cook',action='store_true',help='End-user converter cook: no source-evidence checks or build/ restriction')
+    args=parser.parse_args(argv)
+    if args.release_cook:release_cook()
     output=args.output.resolve()
-    if not output.is_relative_to((ROOT/'build').resolve()) or output==(ROOT/'build').resolve():
+    if not private_output(output,args.release_cook) or output==(ROOT/'build').resolve():
         parser.error('Private native banks stay under an ignored build/ subdirectory')
     if output.exists():parser.error('Use a new output directory to preserve prior evidence')
-    import ndspy.rom
     raw=args.rom.read_bytes();sha=hashlib.sha1(raw).hexdigest()
     if sha!='1367529f2cb23e76ef295cb1727333ae8f0a6cd7':parser.error('Expected supported EU revision0')
     try:
-        rom=ndspy.rom.NintendoDSRom(raw);prepared=[];reports=[]
+        rom=NintendoDSRom(raw);prepared=[];reports=[]
         for identity,data,profile in reviewed_sources(rom,args.profiles):
             bank,report=prepare(data,profile['source'])
             if report['definitions']!=profile['definitions'] or report['images']!=profile['images']:

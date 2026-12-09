@@ -87,8 +87,22 @@ static void compact_topology(){
     assert(moved.source(0).vertex_count()==3&&moved.source(0).index_count()==12);
     moved.reset();assert(!moved.bytes()&&!moved.source(0));
 }
+static void compact_sparse_mesh(){
+    auto bytes=fixture();
+    const unsigned vertices=65536,vertex_at=256,index_at=vertex_at+vertices*sizeof(Vertex);
+    bytes.resize((index_at+6+3)&~3u);
+    put(bytes,12,unsigned(bytes.size()));put(bytes,132,vertices*sizeof(Vertex));put(bytes,136,index_at);
+    // Only two vertices are used, including the highest legal source index.
+    bytes[index_at]=bytes[index_at+1]=bytes[index_at+4]=bytes[index_at+5]=255;
+    seal(bytes);
+    ModelBank bank;assert(ModelBank::open(bytes.data(),bytes.size(),bank)==Error::none);
+    BatchGeometry cache;assert(cache.prepare(bank,4096)==Error::none);
+    const auto part=cache.source(0);
+    assert(part.vertex_count()==2&&part.index_count()==3);
+    assert(part.indices()[0]==0&&part.indices()[1]==1&&part.indices()[2]==0);
+}
 int main(int argc,char** argv) {
-    grouped_geometry();compact_topology();
+    grouped_geometry();compact_topology();compact_sparse_mesh();
     auto bytes=fixture();ModelBank bank;
     assert(ModelBank::open(bytes.data(),bytes.size(),bank)==Error::none);
     assert(bank.meshes()==1 && bank.parts()==1 && bank.matrices()==1 && bank.images()==0);
@@ -135,8 +149,12 @@ int main(int argc,char** argv) {
             for(unsigned m=0;m<bank.meshes();++m){const auto placed=groups.placement(m);if(placed.group!=g)continue;
                 const auto mesh=bank.mesh(m);UvDomain domain;
                 assert(validate(mesh,&domain)==Error::none);
-                for(unsigned w=8;w<=1024;w*=2)for(unsigned h=8;h<=1024;h*=2)
-                    assert(domain.accepts(w,h)==shape.uv.accepts(w,h));
+                unsigned bit=0;
+                for(unsigned w=8;w<=1024;w*=2)for(unsigned h=8;h<=1024;h*=2,++bit){
+                    const bool allowed=domain.accepts(w,h);
+                    assert(allowed==shape.uv.accepts(w,h));
+                    assert(allowed==bool((shape.uv_admission>>bit)&1));
+                }
                 const unsigned stride=mesh.normals?sizeof(NormalVertex):sizeof(Vertex);
                 assert(mesh.normals==shape.normals);
                 assert(!std::memcmp(vertices.data()+placed.vertex*stride,mesh.vertices,mesh.vertex_bytes));

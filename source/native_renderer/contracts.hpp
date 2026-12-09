@@ -67,6 +67,10 @@ struct UvDomain {
         }
     }
     bool accepts(unsigned source_width,unsigned source_height) const noexcept;
+    // Bit (8*w+h) represents the supported pair (8<<w, 8<<h).
+    std::uint64_t accepted_sizes() const noexcept;
+private:
+    bool accepts_axis(unsigned axis,unsigned dimension) const noexcept;
 };
 Error validate(const MeshView& mesh,UvDomain* uv_domain=nullptr) noexcept;
 Error validate(const MeshBytes& mesh,UvDomain* uv_domain=nullptr) noexcept;
@@ -230,6 +234,7 @@ struct Statistics {
     // BUILD140, measured with timings off too: this image's GPU/LCD waits, and
     // the overlapped second image's submit_overlapped entry/exit ticks.
     std::uint64_t blocked_ticks=0,tail_begin_tick=0,tail_end_tick=0;
+    std::uint64_t partial_clears=0; // BUILD180: render-target clears limited to the drawn rows
     std::size_t live_linear_bytes = 0, peak_linear_bytes = 0;
     // Renderer-owned render textures and their depth attachments. External
     // LCD targets/SDK metadata are not included in these resource counters.

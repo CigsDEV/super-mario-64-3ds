@@ -1,29 +1,29 @@
-<h1 align="center">Super Mario 64 DS 3DS</h1>
+<h1 align="center">Super Mario 64 3DS</h1>
 
 <p align="center">
   <strong>Return to the castle. Take both screens with you.</strong><br>
-  A native Super Mario 64 DS port in development for Nintendo 3DS.
+  A native Super Mario 64 DS port for Nintendo 3DS.
 </p>
 
 <p align="center">
-  <a href="https://github.com/EstebanPdN/sm64ds-3ds/releases/tag/beta-02">Download beta-02</a> ·
+  <a href="https://github.com/EstebanPdN/super-mario-64-3ds/releases/tag/v1.0">Download v1.0</a> ·
   <a href="https://estebanpdn.github.io/super-mario-64-ds.html#install">Data preparation guide</a> ·
   <a href="#features">Features</a> ·
   <a href="#documentation">Documentation</a> ·
-  <a href="https://github.com/EstebanPdN/sm64ds-3ds/releases/tag/beta-02">Changelog</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
   <a href="CONTRIBUTING.md">Contribute</a> ·
   <a href="#community-and-bug-reports">Community</a>
 </p>
 
 <p align="center">
-  <a href="docs/COMPATIBILITY.md"><img src="docs/images/badges/status.svg" alt="Status: in development" height="22"></a>
+  <a href="docs/COMPATIBILITY.md"><img src="docs/images/badges/status.svg" alt="Status: stable" height="22"></a>
   <a href="docs/COMPATIBILITY.md"><img src="docs/images/badges/platform.svg" alt="Target: Old and New Nintendo 3DS" height="22"></a>
-  <a href="https://github.com/EstebanPdN/sm64ds-3ds/releases/tag/beta-02"><img src="docs/images/badges/version.svg" alt="Public beta-02" height="22"></a>
+  <a href="https://github.com/EstebanPdN/super-mario-64-3ds/releases/tag/v1.0"><img src="docs/images/badges/version.svg" alt="Release v1.0" height="22"></a>
   <a href="LICENSE.md"><img src="docs/images/badges/license.svg" alt="Component-specific licenses" height="22"></a>
 </p>
 
 <p align="center">
-  <img src="docs/images/showcase-rounded.webp" alt="Yoshi outside Peach’s Castle on the upper screen and the castle grounds map on the touch screen" width="1200">
+  <img src="docs/images/showcase-rounded.webp" alt="Super Mario 64 3DS v1.0 on a New Nintendo 3DS XL: Yoshi in front of Peach’s Castle on the upper screen and the castle grounds map on the touch screen" width="1200">
 </p>
 
 <p align="center">
@@ -40,9 +40,9 @@ analog movement, a touch interface and configurable camera and presentation.
 
 This project was developed with the help of [OpenAI Codex](https://openai.com/codex/). Learn more about the development process [here](AI_DEVELOPMENT.md).
 
-[**Download beta-02**](https://github.com/EstebanPdN/sm64ds-3ds/releases/tag/beta-02). This second public beta uses
-the native renderer from BUILD 148. It targets Old and New Nintendo 3DS
-systems, with hardware compatibility and performance still under testing.
+[**Download v1.0**](https://github.com/EstebanPdN/super-mario-64-3ds/releases/tag/v1.0). The first stable release runs
+on Old and New Nintendo 3DS: 30 FPS on Old 3DS and 60 FPS on New 3DS by
+default, with stereoscopic 3D.
 
 ## Features
 
@@ -52,7 +52,7 @@ systems, with hardware compatibility and performance still under testing.
     <td width="50%" valign="top"><strong>Made for two screens</strong><br>Native upper-screen 3D, stereoscopic presentation and dedicated lower-screen pause and options menus.</td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><strong>Prepare once, load directly</strong><br>The CIA prepares your European DS dump on the console. The Homebrew Launcher build reads the files prepared on your computer.</td>
+    <td width="50%" valign="top"><strong>Prepare once, load directly</strong><br>Forge 3DS Converter turns your European DS dump into one <code>data.sm64ds</code> file. The game loads it directly from the SD card.</td>
     <td width="50%" valign="top"><strong>Keep settings and track problems</strong><br>Persistent options, audio controls, backup recovery and a visible BUILD number for reproducible bug reports.</td>
   </tr>
 </table>
@@ -69,14 +69,21 @@ and the [automatic test mode](docs/TEST_MODE.md) used to measure it.
 
 Use your own European Super Mario 64 DS dump (**ASMP, revision 0**).
 
-- **CIA / HOME Menu.** Copy the extracted `.nds` or a verified `prepared.sm64ds` to `SD:/3ds/sm64ds/`. Install `SM64DS-Beta-02.cia` with FBI. The CIA includes the renderer banks and can prepare your ROM on first launch.
-- **3DSX / Homebrew Launcher (beta-01 only).** Run the [beta-01 converter](https://github.com/EstebanPdN/sm64ds-3ds/blob/beta-01/tools/native_renderer/README.md) on your computer. Copy `prepared.sm64ds`, `build142-data.bin`, the entire `native/` folder and the release 3DSX into `SD:/3ds/sm64ds/`.
+1. Open [Forge 3DS Converter](https://github.com/EstebanPdN/forge-3ds-converter/releases/latest)
+   (1.5.0 or later), pick **Super Mario 64 DS** and your `.nds` file. It writes `data.sm64ds`.
+2. Copy `data.sm64ds` to `SD:/3ds/sm64ds/`.
+3. Install `Super-Mario-64-3DS-v1.0.cia` with FBI, or from Forge Store.
 
-Keep your saves and settings in place. Launch the game, then touch the star on the lower screen to continue.
+> [!IMPORTANT]
+> **Coming from a beta?** Generate `data.sm64ds` again with Forge 3DS Converter 1.5.0
+> or later. Delete the old `prepared.sm64ds`, `mario.sm64ds`, `build142-data.bin` and
+> `native/` files from `SD:/3ds/sm64ds/`. v1.0 does not read them. Keep `user-test.sav`
+> and `settings.ini`: your saves and settings carry over.
 
-Use `SHA256SUMS.txt` from the release to verify the downloads. The automated
-hardware tour is disabled in the beta. Keep ROMs, prepared data, firmware,
-saves and dumps private.
+Launch the game, then touch the star on the lower screen to continue.
+
+Use `SHA256SUMS.txt` from the release to verify the downloads. Keep ROMs,
+generated data, firmware, saves and dumps private.
 
 The [build guide](docs/BUILDING.md) describes the public source reference and
 its development build. See [SD data and recovery](docs/SD-DATA.md) before
@@ -120,8 +127,8 @@ compiler. Clone with the public motion-library submodule:
 <summary><strong>Clone and run the portable checks</strong></summary>
 
 ```sh
-git clone --recurse-submodules https://github.com/EstebanPdN/sm64ds-3ds.git
-cd sm64ds-3ds
+git clone --recurse-submodules https://github.com/EstebanPdN/super-mario-64-3ds.git
+cd super-mario-64-3ds
 python3 scripts/check-repository.py
 cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/host --parallel 4
@@ -139,7 +146,7 @@ compatibility contracts to preserve.
 ## Community and bug reports
 
 [Join Discord](https://discord.com/servers/esteban-s-forge-1533248895663210506) for discussion and testing.
-Use [GitHub issues](https://github.com/EstebanPdN/sm64ds-3ds/issues) for
+Use [GitHub issues](https://github.com/EstebanPdN/super-mario-64-3ds/issues) for
 reproducible bugs, including the visible BUILD number, console model and
 steps to reproduce. Review logs and captures before sharing them; full
 process dumps and game data must remain private.

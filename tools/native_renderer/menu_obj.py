@@ -13,13 +13,14 @@ import struct
 import tempfile
 import zlib
 
-from .audit_models import ROOT, SourceError, span, u32
+from .audit_models import SourceError, private_output, release_cook, span, u32, verify_evidence
 from .bank import Image, tiled_rgba8
 from .image_bank import Entry, build
 from .menu2d import bake_cell
 from .nitro2d import Characters, characters, palette, cells
 from .particles import catalog_header
 from .source_members import menu_member
+from .ndsrom import NintendoDSRom, decompress_lz10
 
 DEFAULT = Path(__file__).with_name('menu_obj_profile.json')
 
@@ -50,10 +51,7 @@ def source_assets(rom, profile):
                              'palettes': {'address': 0x020d7e38, 'count': 6},
                              'cells': {'address': 0x020d7e50, 'count': 6}}:
         raise SourceError('Original menu OBJ table identities')
-    for row in profile['evidence']:
-        path = ROOT / 'third_party/sm64ds-3ds/sm64ds-decomp' / row['source']
-        if hashlib.sha256(path.read_bytes()).hexdigest() != row['sha256']:
-            raise SourceError('Original menu OBJ source evidence changed: ' + row['source'])
+    verify_evidence(profile['evidence'], 'Original menu OBJ source evidence changed')
     ov = rom.loadArm9Overlays([7])[7]
     resources = {}
     for kind, row in profile['tables'].items():
@@ -75,14 +73,13 @@ def source_assets(rom, profile):
     if [len(bank) for bank in cell_banks] != [5, 6, 21, 16, 1, 1]:
         raise SourceError('Original menu OBJ cell roster')
     external = {}
-    import ndspy.lz10
     for index in list(range(24, 32)) + [44, 45]:
         member = menu_member(rom, index, decompress=index == 44)
         decoded = member.data
         if index < 32:
             if decoded[:5] != b'LZ77\x10' or not 8192 < int.from_bytes(decoded[5:8], 'little') < 32768:
                 raise SourceError('Original localized OBJ compression/extent')
-            decoded = bytes(ndspy.lz10.decompress(decoded[4:]))
+            decoded = decompress_lz10(decoded[4:])
             atlas = characters(decoded)
             if atlas.width != 256 or atlas.eight_bit or not 8192 <= len(atlas.pixels) <= 16384:
                 raise SourceError('Original localized OBJ character extent/format')
@@ -167,21 +164,24 @@ def prepare(rom, profile):
     return views, members
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rom', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--profile', type=Path, default=DEFAULT)
     parser.add_argument('--preview', action='store_true')
-    args = parser.parse_args()
+    parser.add_argument('--release-cook', action='store_true',
+                        help='End-user converter cook: no source-evidence checks or build/ restriction')
+    args = parser.parse_args(argv)
+    if args.release_cook:
+        release_cook()
     raw = args.rom.read_bytes();profile = json.loads(args.profile.read_text())
     if hashlib.sha1(raw).hexdigest() != profile['rom_sha1']:
         parser.error('Expected the reviewed supported ROM')
     output = args.output.resolve()
-    if not output.is_relative_to((ROOT / 'build').resolve()) or output.exists():
+    if not private_output(output, args.release_cook) or output.exists():
         parser.error('Use a new private build/ directory')
-    import ndspy.rom
-    views, members = prepare(ndspy.rom.NintendoDSRom(raw), profile)
+    views, members = prepare(NintendoDSRom(raw), profile)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.menu-obj-', dir=output.parent) as temporary:
         staging = Path(temporary) / 'catalog';staging.mkdir()

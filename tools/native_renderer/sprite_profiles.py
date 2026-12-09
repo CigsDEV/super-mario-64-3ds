@@ -9,11 +9,11 @@ import json
 from pathlib import Path
 import struct
 try:
-    from .audit_models import ROOT,SourceError,span,u32
+    from .audit_models import SourceError,span,u32,verify_evidence
     from .animation_profiles import member
     from .texture_sequence import string
 except ImportError:
-    from audit_models import ROOT,SourceError,span,u32
+    from audit_models import SourceError,span,u32,verify_evidence
     from animation_profiles import member
     from texture_sequence import string
 
@@ -25,7 +25,7 @@ def load(rom,path=DEFAULT):
     if config.get('version')!=1 or not isinstance(config.get('models'),list):raise SourceError('Sprite profile schema')
     overlays=rom.loadArm9Overlays([0]);overlay=overlays[0];table=0x020bd4b8-overlay.ramAddress
     span(overlay.data,table,0x80a,4)
-    result={};vendor=(ROOT/'third_party/sm64ds-3ds/sm64ds-decomp').resolve()
+    result={}
     for row in config['models']:
         name,handle=row['model'],row['handle']
         if not isinstance(handle,int) or not 0<=handle<0x80a or name in result:raise SourceError('Sprite profile identity')
@@ -33,10 +33,7 @@ def load(rom,path=DEFAULT):
         if string(overlay.data,offset,0).decode('ascii')!=name:raise SourceError('Sprite handle differs from supported ROM')
         entries=row.get('paired_entries')
         if entries not in (2,11) or not row.get('evidence'):raise SourceError('Unreviewed sprite descriptor range')
-        for proof in row['evidence']:
-            source=(vendor/proof['source']).resolve()
-            if not source.is_relative_to(vendor) or hashlib.sha256(source.read_bytes()).hexdigest()!=proof['sha256']:
-                raise SourceError('Sprite association source evidence changed')
+        verify_evidence(row['evidence'],'Sprite association source evidence changed')
         identity,data=member(rom,name);textures=u32(data,20);palettes=u32(data,28)
         if textures!=entries or palettes!=entries:raise SourceError('Paired menu texture/palette roster differs')
         images=[]

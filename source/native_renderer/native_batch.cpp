@@ -1,4 +1,5 @@
 #include "native_batch.hpp"
+#include "lighting_palette.hpp"
 #include <cstring>
 #include <limits>
 #include <cstdlib>
@@ -20,17 +21,29 @@ Error BatchGeometry::prepare(const ModelBank& bank,std::size_t budget) noexcept 
     if(!bank)return Error::invalid_data;
     std::size_t size=bank.parts()*sizeof(Part);
     if(size>budget)return Error::budget;
-    auto* remap=static_cast<std::uint16_t*>(std::malloc(65536*sizeof(std::uint16_t)));
+    // ModelBank validated every index against its own mesh. The scratch
+    // table is shared across parts and only needs to cover the largest mesh.
+    std::size_t max_vertices=0;
+    for(unsigned m=0;m<bank.meshes();++m){
+        const auto mesh=bank.mesh(m);
+        const auto stride=mesh.normals?sizeof(NormalVertex):sizeof(Vertex);
+        max_vertices=std::max(max_vertices,mesh.vertex_bytes/stride);
+    }
+    auto* remap=static_cast<std::uint16_t*>(std::calloc(max_vertices,sizeof(std::uint16_t)));
     if(!remap)return Error::out_of_memory;
     std::array<std::uint16_t,ModelBank::max_parts> unique{};
     Error error=Error::none;
     for(unsigned p=0;p<bank.parts();++p){const auto part=bank.part(p);const auto mesh=bank.mesh(part.mesh);
         const auto index=[&](unsigned i){const auto* b=mesh.indices+(part.first+i)*2;return unsigned(b[0])|(unsigned(b[1])<<8);};
-        for(unsigned i=0;i<part.count;++i)remap[index(i)]=0xffffu;
-        for(unsigned i=0;i<part.count;++i){auto& mapped=remap[index(i)];
-            if(mapped==0xffffu){
+        // Count distinct vertices in one pass. Zero means unseen, and each
+        // part gets a new tag even when it shares source indices with another.
+        static_assert(ModelBank::max_parts<=UINT16_MAX);
+        const auto tag=static_cast<std::uint16_t>(p+1);
+        for(unsigned i=0;i<part.count;++i){auto& seen=remap[index(i)];
+            if(seen!=tag){
                 if(unique[p]==NativeBatchPlan::max_vertices){error=Error::capacity;break;}
-                mapped=unique[p]++;
+                seen=tag;
+                ++unique[p];
             }
         }
         if(error!=Error::none)break;
@@ -111,6 +124,66 @@ Error NativeBatchPlan::append(BatchRange range,const Material& material,const Ma
         auto& group=span_[spans_++];group.mesh=range.mesh;group.material=material;
         group.lit=bool(lighting);group.lighting=lighting?lighting->material:LightingMaterial{};
         group.lights=lighting&&lighting->material.mask?lighting->lights:nullptr;
+        group.first=range.first;group.count=0;group.used=0;open_=true;
+    }
+    auto& group=span_[spans_-1];group.palette[range.slot]=matrix;group.basis[range.slot]=basis;
+    group.used|=bit;group.count+=range.count;output=unsigned(spans_-1);return Error::none;
+}
+namespace {
+// a==b for two floats, without VFP compares and flag transfers.
+inline bool same_float(float a,float b) noexcept {
+    std::uint32_t x,y;std::memcpy(&x,&a,4);std::memcpy(&y,&b,4);
+    const auto ax=x&0x7fffffffu,ay=y&0x7fffffffu;
+    if(ax>0x7f800000u||ay>0x7f800000u)return false; // NaN
+    return x==y||(ax|ay)==0;
+}
+// span.material==(material with its texture replaced), field by field as
+// Material::operator== compares them.
+inline bool same_material(const Material& span,const Material& m,Texture texture) noexcept {
+    if(!(span.texture==texture&&span.blend==m.blend&&span.cull==m.cull&&span.depth_test==m.depth_test&&
+         span.depth_write==m.depth_write&&span.sample_alpha==m.sample_alpha&&span.alpha_cutoff==m.alpha_cutoff&&
+         span.uv_mode==m.uv_mode&&span.tint==m.tint&&span.brightness==m.brightness&&span.fog==m.fog&&
+         span.shadow_id==m.shadow_id&&span.wrap_s==m.wrap_s&&span.wrap_t==m.wrap_t))return false;
+    if(m.uv_mode==UvMode::fixed||m.uv_mode==UvMode::normal)return span.fixed_uv==m.fixed_uv;
+    for(unsigned i=0;i<6;++i)if(!same_float(span.uv[i],m.uv[i]))return false;
+    return true;
+}
+}
+Error NativeBatchPlan::append_part(BatchRange range,const Material& material,Texture texture,const Matrix* matrix,
+    const PreparedLighting* lighting,const LightSet* lights,unsigned& output) noexcept {
+    if(sealed_||error_!=Error::none)return error_==Error::none?Error::invalid_phase:error_;
+    if(!matrix||!range||range.slot>=8||range.first%3||range.count%3||range.count>std::numeric_limits<std::uint32_t>::max()-range.first)
+        return error_=Error::invalid_data;
+    if(material.uv_mode!=UvMode::affine)return Error::unsupported;
+    const bool masked=lighting&&lighting->material.mask;
+    if(lighting){const auto& m=lighting->material; // supports()
+        if(m.toon||(m.mask&&m.specular&&m.use_shininess))return Error::unsupported;
+        if(m.mask)for(auto value:lighting->normal)if(value<-32768||value>32767)return Error::unsupported;
+    }
+    const LightSet* input_lights=masked?lights+lighting->lights:nullptr;
+    BatchBasis basis{};
+    if(masked)for(unsigned row=0;row<3;++row)for(unsigned axis=0;axis<3;++axis)
+        basis[row][axis]=std::int16_t(lighting->normal[axis*3+row]);
+    const auto bit=std::uint8_t(1u<<range.slot);
+    bool compatible=open_&&span_[spans_-1].mesh==range.mesh;
+    if(compatible){const auto& group=span_[spans_-1];
+        // same_lighting()
+        bool lighting_same=group.lit==bool(lighting);
+        if(lighting_same&&lighting){
+            lighting_same=group.lighting==lighting->material;
+            if(lighting_same&&group.lights!=input_lights)
+                for(unsigned i=0;i<4&&lighting_same;++i)
+                    if((lighting->material.mask&(1u<<i))&&!(group.lights->light[i]==input_lights->light[i]))lighting_same=false;
+        }
+        compatible=group.first+group.count==range.first&&same_material(group.material,material,texture)&&lighting_same&&
+            (!(group.used&bit)||((group.palette[range.slot]==matrix||!std::memcmp(group.palette[range.slot],matrix,sizeof(*matrix)))&&
+                group.basis[range.slot]==basis));
+    }
+    if(!compatible){
+        if(spans_==max_spans)return error_=Error::capacity;
+        auto& group=span_[spans_++];group.mesh=range.mesh;group.material=material;group.material.texture=texture;
+        group.lit=bool(lighting);group.lighting=lighting?lighting->material:LightingMaterial{};
+        group.lights=input_lights;
         group.first=range.first;group.count=0;group.used=0;open_=true;
     }
     auto& group=span_[spans_-1];group.palette[range.slot]=matrix;group.basis[range.slot]=basis;

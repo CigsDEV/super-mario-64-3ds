@@ -21,7 +21,7 @@ def sources():
            'tools/generate_integrated_loading_style.py','build/integrated-native/rom-bootstrap/loading_style.hpp',
            'tests/test_integrated_rom_art.cpp','source/integrated_native/setup_power.hpp','tests/test_integrated_setup_power.cpp',
            'source/integrated_native/packed_assets.hpp','source/integrated_native/packed_assets_3ds.hpp',
-           'source/integrated_native/packed_builder.hpp','tests/test_integrated_packed_builder.cpp',
+           'source/integrated_native/packed_native.hpp','source/integrated_native/native_bank_set.hpp',
            'source/integrated_native/rom_setup_3ds.hpp','tests/test_integrated_loading.cpp',
            'tests/test_integrated_dsp_bootstrap.cpp']
     return {name:sha(ROOT/name) for name in names}
@@ -38,7 +38,9 @@ def check(verify_only=False,rom=None):
     folder=OUT/('setup-host-'+str(time.time_ns()));folder.mkdir()
     compiler=shutil.which('clang++') or shutil.which('c++');assert compiler
     results={}
-    for name in ['loading','dsp_bootstrap','rom_art','rom_discovery','setup_power','packed_builder']:
+    # The on-console ROM->SM64DSP1 builder (packed_builder.hpp) is retired: the
+    # game reads only data.sm64ds (SM64DSP2), checked by tests/test_packed_v2.py.
+    for name in ['loading','dsp_bootstrap','rom_art','rom_discovery','setup_power']:
         test=folder/('test-'+name)
         command=[compiler,'-std=c++17','-O1','-g','-Wall','-Wextra','-Werror',
                  '-fsanitize=address,undefined','-fno-sanitize-recover=all','-fno-omit-frame-pointer',
@@ -52,17 +54,6 @@ def check(verify_only=False,rom=None):
         arguments=[str(rom),str(reference)] if name=='rom_discovery' else \
             [str(folder/'previews'),str(rom)] if name=='loading' else \
             [str(rom),str(OUT/'loading-authentic/rom-art-reference')] if name=='rom_art' else []
-        if name=='packed_builder':
-            import struct
-            manifest=json.loads((OUT/'rom-bootstrap/manifest-report.json').read_text())
-            golden=folder/'golden.sm64ds';private_work=folder/'builder-work';private_work.mkdir()
-            with golden.open('wb') as output:
-                output.write(struct.pack('<8sIIQ16s64s24s',b'SM64DSP1',1,manifest['file_count'],manifest['total_bytes'],
-                    manifest['schema_id'].encode(),manifest['metadata_sha256'].encode(),bytes(24)))
-                for entry in manifest['files']:
-                    with (reference/entry['path']).open('rb') as source:
-                        shutil.copyfileobj(source,output,length=65536)
-            arguments=[str(rom),str(golden),str(reference),str(private_work)]
         command=[str(test),*arguments]
         ran=subprocess.run(command,capture_output=True,text=True)
         (folder/(name+'-test.log')).write_text(ran.stdout+ran.stderr);ran.check_returncode()

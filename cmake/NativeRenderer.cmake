@@ -316,6 +316,14 @@ else()
   target_compile_definitions(native_background_reference PRIVATE __3DS__=1)
   target_include_directories(native_background_reference PRIVATE third_party/sm64ds-3ds/port/ntr/include)
   target_compile_options(native_background_reference PRIVATE -UNDEBUG)
+  # BUILD163: DS 2D -> GPU textures (text BG, affine map, OBJ atlas) against the CPU PPU bridge.
+  add_executable(test_native_ds2d_textures tests/native_renderer/ds2d_textures_reference.cpp
+    third_party/sm64ds-3ds/port/ntr/ppu.cpp third_party/sm64ds-3ds/port/ntr/bitmap.cpp
+    third_party/sm64ds-3ds/port/ntr/vram_banks.cpp)
+  target_compile_definitions(test_native_ds2d_textures PRIVATE __3DS__=1)
+  target_include_directories(test_native_ds2d_textures PRIVATE third_party/sm64ds-3ds/port/ntr/include source/native_renderer)
+  target_compile_options(test_native_ds2d_textures PRIVATE -UNDEBUG)
+  add_test(NAME native_ds2d_textures COMMAND test_native_ds2d_textures)
   add_executable(test_native_menu_display_state tests/native_renderer/menu_display_state.cpp)
   target_link_libraries(test_native_menu_display_state PRIVATE sm64ds_renderer_game_hooks)
   target_compile_options(test_native_menu_display_state PRIVATE -UNDEBUG -Wall -Wextra -Werror)
@@ -442,6 +450,7 @@ else()
   target_compile_options(test_native_canvas_catalog PRIVATE -UNDEBUG -Wall -Wextra -Werror)
   add_test(NAME native_canvas_catalog COMMAND test_native_canvas_catalog "${NATIVE_CANVAS_FIXTURE}")
   add_test(NAME native_background_preparation COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/native_renderer/test_backgrounds.py")
+  add_test(NAME native_ndsrom_reader COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/native_renderer/test_ndsrom.py")
   add_executable(test_native_scene_capture tests/native_renderer/scene_capture.cpp)
   target_link_libraries(test_native_scene_capture PRIVATE sm64ds_renderer_contracts)
   target_compile_options(test_native_scene_capture PRIVATE -UNDEBUG -Wall -Wextra -Werror)
@@ -502,11 +511,35 @@ else()
     "${PROJECT_SOURCE_DIR}/tests/native_renderer/test_game_preparer.py")
   add_test(NAME native_affine_front_reference COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/native_renderer/test_affine_front.py")
+  add_test(NAME native_map_tone_reference COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/native_renderer/test_native_map_tone.py")
+  add_test(NAME native_map_objects_reference COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/native_renderer/test_native_map_objects.py")
+  add_test(NAME native_hud_objects_reference COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/native_renderer/test_native_hud_objects.py")
   add_test(NAME native_cia_policy COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/test_native_cia_policy.py")
   add_executable(test_native_frame_timeline tests/native_renderer/frame_timeline.cpp)
   target_include_directories(test_native_frame_timeline PRIVATE source/native_renderer)
   add_test(NAME native_frame_timeline COMMAND test_native_frame_timeline)
+  add_executable(test_native_forge_phases tests/native_renderer/forge_phases.cpp)
+  target_include_directories(test_native_forge_phases PRIVATE source/native_renderer)
+  target_compile_options(test_native_forge_phases PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+  add_test(NAME native_forge_phases COMMAND test_native_forge_phases)
+  # BUILD164 Forge-Profile columns (tools/native_renderer/pipeline/build_numbered_gameplay.py forge-profile).
+  add_executable(test_native_forge_phases_profile tests/native_renderer/forge_phases.cpp)
+  target_include_directories(test_native_forge_phases_profile PRIVATE source/native_renderer)
+  target_compile_definitions(test_native_forge_phases_profile PRIVATE SM64DS_FORGE_PROFILE=1)
+  target_compile_options(test_native_forge_phases_profile PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+  add_test(NAME native_forge_phases_profile COMMAND test_native_forge_phases_profile)
+  add_test(NAME native_forge_reentry COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/native_renderer/test_forge_reentry.py")
+  # BUILD166 Forge-Profile actor clocks (forge_actor_profile_3ds.cpp writes actors-NN.csv).
+  add_executable(test_native_forge_actor_profile tests/native_renderer/forge_actor_profile.cpp)
+  target_compile_options(test_native_forge_actor_profile PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+  add_test(NAME native_forge_actor_profile COMMAND test_native_forge_actor_profile)
+  add_test(NAME native_forge_actor_profile_analyzer COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/native_renderer/test_forge_actor_profile.py" $<TARGET_FILE:test_native_forge_actor_profile>)
   add_executable(test_native_model_bank tests/native_renderer/model_bank.cpp)
   target_link_libraries(test_native_model_bank PRIVATE sm64ds_renderer_contracts)
   target_compile_options(test_native_model_bank PRIVATE -UNDEBUG -Wall -Wextra -Werror)

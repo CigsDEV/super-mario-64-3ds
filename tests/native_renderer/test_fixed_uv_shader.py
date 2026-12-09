@@ -8,9 +8,10 @@ import math
 import random
 import re
 import struct
-import subprocess
 import sys
 import unittest
+
+from host_probe import run_probe
 
 ROOT=Path(__file__).resolve().parents[2]
 
@@ -75,7 +76,7 @@ class FixedShaderTests(unittest.TestCase):
             dimensions=tuple(8<<rng.randrange(8) for _ in range(4))
             cases.append((s,t,coefficients,dimensions))
         data=''.join(' '.join(str(v) for v in (*c,*dimensions))+'\n' for s,t,c,dimensions in cases)
-        output=subprocess.run([PACKER],input=data,text=True,check=True,stdout=subprocess.PIPE).stdout.splitlines()
+        output=run_probe(PACKER, data)
         self.assertEqual(len(output),len(cases));constants,instructions=kernel()
         for number,((s,t,c,dimensions),line) in enumerate(zip(cases,output)):
             w,h,sw,sh=dimensions;packed=[float(v) for v in line.split()];self.assertEqual(len(packed),28)

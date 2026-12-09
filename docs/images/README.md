@@ -1,8 +1,12 @@
 # README presentation assets
 
-No hero image is selected for the README. The maintainer removed the temporary
-capture until official project artwork is available; do not restore it as a
-promotional image.
+`showcase-rounded.webp` (1672×941, 40 px rounded corners) is the README hero.
+It was built from the shared `NINTENDO_3DS_DEVICE_TEMPLATE.png` console frame
+at 736 px wide, with native v1.0 (BUILD 185) captures in its screens: Yoshi in
+front of Peach's Castle on the upper screen and the castle grounds map on the
+touch screen. Both were taken in Azahar (New 3DS model), not on a console. The
+background is the v1.0 file-select castle, blurred and lightened, and the logo
+is the `Frontal.png` render under `assets/banners/super-mario-64-3ds/`.
 
 `build-24-pause.png` remains an unchanged 400×480 native display capture from the
 local BUILD 24 Azahar New-model session. It shows Bob-omb Battlefield and
@@ -23,6 +27,7 @@ buttons used by Starwing, MK64, Zelda and DuskLight. They were copied unchanged
 from `EstebanPdN/starwing-3ds/docs/images/`; the Discord mark retains Discord's
 branding. Keep their proportions, icon paths, typography and colors intact.
 
-The approved 3D logo used for local CIA packaging remains under
-`assets/banners/approved-logo-v2/`; raw references and abandoned design
+The 3D logo used for local CIA packaging is the static logo-only banner under
+`assets/banners/super-mario-64-3ds/`; the previous revision stays in
+`assets/banners/approved-logo-v2/`. Raw references and abandoned design
 iterations remain local. No unrelated port's hero or branding is reused.

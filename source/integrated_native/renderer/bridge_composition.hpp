@@ -32,7 +32,7 @@ inline std::uint32_t foreground(const Pixel& p) noexcept {
     }
     const bool semi=(p.front_layer&128)!=0;
     const bool gx_back=geometry_before(p.geometry_priority,p.back_layer,p.back_priority);
-    const bool blend_first=semi||((p.window&32)&&mode==1&&(p.blend&(1u<<layer)));
+    const bool blend_first=semi||((p.window&32)&&mode==1&&layer<32&&(p.blend&(1u<<layer)));
     if(gx_back&&blend_first&&(p.blend&0x100)){
         const auto a=semi&&p.obj_alpha<=16?p.obj_alpha:std::min(p.alpha&31u,16u);
         const auto b=semi&&p.obj_alpha<=16?16-a:std::min((p.alpha>>8)&31u,16u);
@@ -42,78 +42,79 @@ inline std::uint32_t foreground(const Pixel& p) noexcept {
     }
     return p.resolved|0xff000000u;
 }
-// Exact table form of foreground(). Besides the per-frame state, the result
-// depends on a pixel only through (front layer + semi bit, front priority,
-// back layer, back priority), window bits 0 (BG0/geometry) and 5 (effects),
-// and, for a semi OBJ only, whether its own alpha (<= 16) is the blend
-// coefficient. Each combination is resolved once by foreground() itself into
-// one of five colour forms and reused. BUILD124: windows and per-OBJ alpha
-// joined the table (pause and course-clear menus composed their top screen
-// per pixel in ~35 ms on the Old 3DS). Fields above 7, and any combination
-// whose result fits no form, use foreground().
-class ForegroundTable {
-public:
-    void configure(unsigned geometry_priority,unsigned blend,unsigned alpha,unsigned brightness) noexcept {
-        if(valid_&&gp_==geometry_priority&&blend_==blend&&alpha_==alpha&&brightness_==brightness)return;
-        valid_=true;gp_=geometry_priority;blend_=blend;alpha_=alpha;brightness_=brightness;
-        for(auto& e:entry_)e=kUnknown;
-        register_set_=tone_set_=false;
-    }
-    // Inlined per pixel: one byte lookup and a colour form. Learning a new
-    // combination and the reference path stay out of line (ARM11: a call
-    // per pixel cost more than the table saves).
-    __attribute__((always_inline)) std::uint32_t pixel(std::uint32_t front,std::uint32_t resolved,unsigned front_layer,unsigned front_priority,
-                        unsigned back_layer,unsigned back_priority,unsigned window=63u,unsigned obj_alpha=0u) noexcept {
-        if(__builtin_expect(((front_layer&127u)|front_priority|back_layer|back_priority)>7u,0))
-            return reference(front,resolved,front_layer,front_priority,back_layer,back_priority,window,obj_alpha);
-        const unsigned own=(front_layer>>7)&(obj_alpha<=16u?1u:0u);
-        const unsigned index=(own<<15)|((window&1u)<<14)|(((window>>5)&1u)<<13)|(((front_layer>>7)&1u)<<12)|
-                             ((front_layer&7u)<<9)|(front_priority<<6)|(back_layer<<3)|back_priority;
-        unsigned e=entry_[index];
-        if(__builtin_expect(e==kUnknown,0))e=learn(index,front_layer,front_priority,back_layer,back_priority,window,own);
-        switch(e){
-        case kTransparent:return 0;
-        case kResolved:return resolved|0xff000000u;
-        case kRegisterAlpha:return (front&0xffffffu)|(register_alpha_<<24);
-        case kOwnAlpha:return (front&0xffffffu)|(((obj_alpha*255u+8u)/16u)<<24);
-        case kTone:return tone_;
-        default:return reference(front,resolved,front_layer,front_priority,back_layer,back_priority,window,obj_alpha);
-        }
-    }
-private:
-    enum : std::uint8_t {kUnknown,kTransparent,kResolved,kRegisterAlpha,kOwnAlpha,kTone,kSlow};
-    __attribute__((noinline)) std::uint32_t reference(std::uint32_t front,std::uint32_t resolved,unsigned fl,unsigned fp,unsigned bl,unsigned bp,
-                            unsigned window,unsigned obj_alpha) const noexcept {
-        Pixel p{front,resolved,fl,fp,bl,bp,gp_,window,obj_alpha,blend_,alpha_,brightness_};return foreground(p);
-    }
-    __attribute__((noinline)) unsigned learn(unsigned index,unsigned fl,unsigned fp,unsigned bl,unsigned bp,unsigned window,unsigned own) noexcept {
-        return entry_[index]=classify(fl,fp,bl,bp,window,own);
-    }
-    std::uint8_t classify(unsigned fl,unsigned fp,unsigned bl,unsigned bp,unsigned window,unsigned own) noexcept {
-        // Distinct sentinel colours identify which form foreground() chose;
-        // geometry results are colour-independent constants (0 or a tone).
-        constexpr std::uint32_t front_sentinel=0x00123456u,resolved_sentinel=0x00654321u;
-        const unsigned w=(window&1u)|(window&32u);
-        const auto r=reference(front_sentinel,resolved_sentinel,fl,fp,bl,bp,w,own?5u:17u);
-        if(r==(resolved_sentinel|0xff000000u))return kResolved;
-        if((r&0xffffffu)==front_sentinel){
-            if(!own){
-                // Every register-alpha form of one state shares one alpha.
-                if(!register_set_){register_set_=true;register_alpha_=r>>24;}
-                return (r>>24)==register_alpha_?kRegisterAlpha:kSlow;
-            }
-            // The own alpha must follow the pixel's value, endpoints included.
-            for(unsigned a:{0u,5u,11u,16u})if(reference(front_sentinel,resolved_sentinel,fl,fp,bl,bp,w,a)!=(front_sentinel|(((a*255u+8u)/16u)<<24)))return kSlow;
-            return kOwnAlpha;
-        }
-        if(r==0)return kTransparent;
-        if(!tone_set_){tone_set_=true;tone_=r;}
-        return r==tone_?kTone:kSlow;
-    }
-    std::uint8_t entry_[1u<<16]{};
-    std::uint32_t register_alpha_=0,tone_=0;bool register_set_=false,tone_set_=false;
-    unsigned gp_=0,blend_=0,alpha_=0,brightness_=0;bool valid_=false;
+struct ForegroundPlanes {
+    const std::uint32_t *front,*resolved;
+    const std::uint8_t *front_layer,*front_priority,*back_layer,*back_priority;
+    const std::uint8_t *window,*obj_alpha; // Absent planes mean window 63 and OBJ alpha 0.
 };
+
+namespace detail {
+constexpr unsigned no_alpha=17;
+
+inline std::uint32_t alpha_bits(unsigned coefficient) noexcept {
+    return ((coefficient*255u+8u)/16u)<<24;
+}
+
+template<bool windows,bool blend_geometry,bool own_alpha>
+inline bool compose_pixels(const ForegroundPlanes& p,std::uint32_t* out,unsigned count,
+                           unsigned gp,std::uint32_t tone,unsigned first_targets,
+                           unsigned register_alpha) noexcept {
+    std::uint32_t any=0;
+    for(unsigned i=0;i<count;++i){
+        const unsigned window=windows?p.window[i]:63;
+        std::uint32_t value;
+        if(!(window&1)){
+            value=p.resolved[i]|0xff000000u;
+        }else{
+            const unsigned front_layer=p.front_layer[i];
+            if(geometry_before(gp,front_layer,p.front_priority[i])){
+                value=(window&32)?tone:0;
+            }else{
+                unsigned coefficient=no_alpha;
+                if constexpr(blend_geometry){
+                    const unsigned layer=front_layer&127u;
+                    if(front_layer&128){
+                        coefficient=own_alpha?p.obj_alpha[i]:0;
+                        if(coefficient>16)coefficient=register_alpha;
+                    }else if((window&32)&&layer<32&&(first_targets&(1u<<layer))){
+                        coefficient=register_alpha;
+                    }
+                }
+                if(blend_geometry&&coefficient<=16&&geometry_before(gp,p.back_layer[i],p.back_priority[i]))
+                    value=(p.front[i]&0xffffffu)|alpha_bits(coefficient);
+                else value=p.resolved[i]|0xff000000u;
+            }
+        }
+        out[i]=value;
+        any|=value;
+    }
+    return any!=0;
+}
+} // namespace detail
+
+// Resolve register effects once per plane. Priority and brightness need only
+// the front metadata, and alpha reads the back planes only for blend candidates.
+inline bool compose_foreground(const ForegroundPlanes& p,std::uint32_t* out,unsigned count,
+                               unsigned gp,unsigned blend,unsigned alpha,unsigned brightness) noexcept {
+    const unsigned mode=(blend>>6)&3;
+    std::uint32_t tone=0;
+    if((blend&1)&&(mode==2||mode==3))
+        tone=detail::alpha_bits(std::min(brightness,16u))|(mode==2?0xffffffu:0u);
+    if(!(blend&0x100)){
+        if(p.window)return detail::compose_pixels<true,false,false>(p,out,count,gp,tone,0,0);
+        return detail::compose_pixels<false,false,false>(p,out,count,gp,tone,0,0);
+    }
+    const auto a=std::min(alpha&31u,16u),b=std::min((alpha>>8)&31u,16u);
+    const auto register_alpha=a+b==16?a:detail::no_alpha;
+    const auto first_targets=mode==1?blend:0;
+    if(p.window){
+        if(p.obj_alpha)return detail::compose_pixels<true,true,true>(p,out,count,gp,tone,first_targets,register_alpha);
+        return detail::compose_pixels<true,true,false>(p,out,count,gp,tone,first_targets,register_alpha);
+    }
+    if(p.obj_alpha)return detail::compose_pixels<false,true,true>(p,out,count,gp,tone,first_targets,register_alpha);
+    return detail::compose_pixels<false,true,false>(p,out,count,gp,tone,first_targets,register_alpha);
+}
+
 inline bool geometry_effect_edge(std::uint32_t pixel,unsigned window,unsigned blend,unsigned brightness) noexcept {
     if(!(window&1))return false;
     Pixel p;p.window=window;p.blend=blend;p.brightness=brightness;
@@ -142,7 +143,7 @@ inline bool sky_strips(const std::uint32_t* front,const std::uint32_t* back,
             for(unsigned shift=0;shift<24;shift+=8){
                 unsigned q=(color>>(shift+2))&63;
                 q=mode==2?q+((63-q)*factor+8)/16:q-(q*factor+7)/16;
-                rgb|=(q<<2)<<shift;
+                rgb|=((q<<2)|(q>>4))<<shift;
             }
             color=rgb;
         }

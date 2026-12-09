@@ -3,6 +3,7 @@
 namespace sm64ds::render {
 class ModelBank;
 struct SceneView;
+struct PreparedLighting;
 struct BatchVertex {NormalVertex source;std::array<std::uint8_t,4> rows;};
 static_assert(sizeof(BatchVertex)==36&&offsetof(BatchVertex,rows)==32);
 // Four consecutive MVP rows for a validated palette slot (0..7). The
@@ -80,6 +81,17 @@ public:
     // The matrix and lighting->lights are borrowed, unchanged, until the next
     // reset() or the last draw of this plan, whichever comes first.
     Error append(BatchRange,const Material&,const Matrix*,const LightingInput*,unsigned& span) noexcept;
+    // BUILD164: append() for a captured part, without building the Material
+    // and LightingInput the caller used to copy for it. `material` is the
+    // part's (its texture field is ignored), `texture` the resolved image,
+    // `lighting` the part's palette state (null when unlit) and `lights` the
+    // palette's light sets. Exactly append(range, material with texture,
+    // matrix, &{mask ? lights+lighting->lights : null, normal, material}):
+    // the same spans, values, borrowed pointers and result (host-tested in
+    // tests/native_renderer/render_cuts.cpp). Comparisons stay exact: float
+    // equality in integer registers (+0 equals -0, NaN equals nothing).
+    Error append_part(BatchRange,const Material& material,Texture texture,const Matrix*,
+                      const PreparedLighting* lighting,const LightSet* lights,unsigned& span) noexcept;
     Error seal() noexcept;
     bool ready() const noexcept {return sealed_;}
     std::size_t spans() const noexcept {return sealed_?spans_:0;}

@@ -22,9 +22,7 @@ public:
             }
             // Equality of admission for EVERY supported source dimension keeps
             // the fixed-UV precision contract identical after taking the union.
-            std::uint64_t admission=0;unsigned bit=0;
-            if(merge)for(unsigned w=8;w<=1024;w*=2)for(unsigned h=8;h<=1024;h*=2,++bit)
-                if(uv.accepts(w,h))admission|=std::uint64_t(1)<<bit;
+            const auto admission=merge?uv.accepted_sizes():0;
             unsigned g=0;
             for(;merge&&g<count_;++g){const auto& a=group_[g];
                 if(a.normals==mesh.normals&&a.uv_admission==admission&&

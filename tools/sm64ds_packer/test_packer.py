@@ -8,7 +8,8 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from core import HEADER, Cancelled, convert, recipes
+from core import (COMMON_SET, HEADER, PHASES, Cancelled, align, bank_cook, convert, read_native_index, recipes,
+                  verify_package)
 
 
 class ConversionTests(unittest.TestCase):
@@ -21,17 +22,30 @@ class ConversionTests(unittest.TestCase):
     def test_canonical_output(self):
         manifest = recipes()
         result = convert(ROM, self.output)
-        self.assertEqual(result['bytes'], 15686873)
+        cook = bank_cook()
+        self.assertEqual(result['bytes'], self.output.stat().st_size)
+        self.assertEqual((result['native_banks'], result['bank_set_sha256']), (cook.BANK_COUNT, cook.BANK_SET_SHA256))
+        self.assertEqual(verify_package(self.output, manifest['files'], cook.BANK_SET_SHA256)[0], result['sha256'])
         with self.output.open('rb') as archive:
-            magic, version, count, total, schema, metadata, reserved = HEADER.unpack(archive.read(128))
-            self.assertEqual((magic, version, count, total, reserved), (b'SM64DSP1', 1, 2450, 15686745, bytes(24)))
+            magic, version, count, total, schema, metadata, offset, size, banks, preload = HEADER.unpack(archive.read(128))
+            self.assertEqual((magic, version, count, total, banks), (b'SM64DSP3', 3, 2450, 15686745, 542))
+            self.assertEqual(align(offset + size) + preload, result['bytes'])
+            info, _ = read_native_index(archive, result['bytes'])
+            sets = info['preload']['sets']
+            self.assertIn(COMMON_SET, sets)
+            self.assertEqual(set(sets), set(range(52)) | {COMMON_SET})  # every level, statically
+            self.assertEqual(sum(1 for m in info['preload']['bank_map'] if m), 506)
+            # Static sets cover every console recording (convert() refuses
+            # otherwise) and fit the Old 3DS budget (10 MiB) with margin.
+            self.assertLessEqual(max(kib + result['preload_kib']['common'] for name, kib in
+                                     result['preload_kib'].items() if name != 'common'), 9 * 1024 + 768)
+            archive.seek(128)
             self.assertEqual(schema.decode(), manifest['schema_id'])
             self.assertEqual(metadata.decode(), manifest['metadata_sha256'])
             for entry in manifest['files']:
                 payload = archive.read(entry['size'])
                 self.assertEqual(hashlib.sha256(payload).hexdigest(), entry['sha256'])
                 self.assertEqual(payload, (REFERENCE / entry['path']).read_bytes())
-            self.assertEqual(archive.read(), b'')
     def test_wrong_rom_and_size_leave_existing_output(self):
         self.output.write_bytes(b'original')
         bad = self.directory / 'bad.NdS'
@@ -47,7 +61,7 @@ class ConversionTests(unittest.TestCase):
             self.assertEqual(self.output.read_bytes(), b'original')
             self.assertEqual(list(self.directory.glob('*.part')), [])
     def test_cancellation_at_all_phases(self):
-        for phase in ('Checking ROM', 'Creating .sm64ds', 'Verifying .sm64ds'):
+        for phase, _ in PHASES:
             with self.subTest(phase=phase):
                 self.output.write_bytes(b'original')
                 cancellation = threading.Event()
