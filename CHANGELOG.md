@@ -8,7 +8,7 @@ candidates; each release names the BUILD it ships.
 > [!IMPORTANT]
 > **Coming from a beta?** Your old game files do not work with v1.0. Make
 > `data.sm64ds` again from your ROM with [Forge 3DS Converter](https://github.com/EstebanPdN/forge-3ds-converter/releases/latest)
-> 1.5.0 or later and copy it to `SD:/3ds/sm64ds/`. Delete the old
+> 1.6 or later and copy it to `SD:/3ds/sm64ds/`. Delete the old
 > `prepared.sm64ds`, `mario.sm64ds`, `build142-data.bin` and `native/` files.
 > Keep `user-test.sav` and `settings.ini`.
 
