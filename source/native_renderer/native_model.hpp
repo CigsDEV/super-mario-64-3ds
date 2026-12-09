@@ -2,6 +2,7 @@
 #include "citro3d_backend.hpp"
 #include "model_bank.hpp"
 #include "model_instance.hpp"
+#include "captured_frame.hpp"
 
 namespace sm64ds::render {
 // Shared, resident model asset. Instances supply pose/camera and optional
@@ -48,6 +49,9 @@ private:
     // palette_resolved: the caller resolved every state of this palette
     // (resolve_lighting for each index below state_count) without error.
     Error validate_prepared(const PreparedPart*,std::size_t,LightingPaletteView,bool palette_resolved=false) const noexcept;
+    // BUILD164: captured_frame.hpp validate_parts over this model's resources
+    // (PartCheck::captured for a frame the game thread captured).
+    Error validate_parts_mode(const PreparedPart*,std::size_t,const LightingPaletteView&,PartCheck) const noexcept;
     Error draw_prepared_part(unsigned,const PreparedPart&,LightingPaletteView) const noexcept;
     bool empty_part(unsigned index) const noexcept {return empty_parts_[index/32]&(1u<<(index%32));}
     void* batch_storage_=nullptr;

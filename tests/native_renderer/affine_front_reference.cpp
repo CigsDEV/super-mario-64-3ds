@@ -161,7 +161,13 @@ int main(){
     for(unsigned i=8;i<16;++i){half(0x07000400+i*8,20+(i-8)*11|0x2000|((i&1)?0x400:0));half(0x07000402+i*8,(i-8)*27|0x4000);}
     ntr::PpuGpuAffineLayer ignored{};
     word(regs,display|0x2000);assert(!ntr::ppu_prepare_native_affine(ntr::ENGINE_B,buffers[0],ignored));word(regs,display);
+#ifdef SM64DS_NATIVE_MAP_TONE
+    // BUILD163 (native_map_tone_patch): a brightness effect without a
+    // visible target changes nothing and is admitted (see native_map_tone_reference.cpp).
+    half(regs+0x50,0x0080);assert(ntr::ppu_prepare_native_affine(ntr::ENGINE_B,buffers[0],ignored));
+#else
     half(regs+0x50,0x0080);assert(!ntr::ppu_prepare_native_affine(ntr::ENGINE_B,buffers[0],ignored));
+#endif
     half(regs+0x50,0x0100);assert(!ntr::ppu_prepare_native_affine(ntr::ENGINE_B,buffers[0],ignored));half(regs+0x50,0);
     half(0x07000404+9*8,18|0xc00);assert(!ntr::ppu_prepare_native_affine(ntr::ENGINE_B,buffers[0],ignored));
     std::printf("PASS: %u authored native-affine publications (%u with GPU text layers), %u pixels checked (%u exact, %u GPU-blended within %u/255, worst %u), four unsupported admissions refused\n",

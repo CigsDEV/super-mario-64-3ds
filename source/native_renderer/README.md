@@ -57,6 +57,11 @@ can measure both paths with the same build:
 - `sin-recortes.txt`: the BUILD 133 paths of every exact cost cut
   (`sm64ds::perf::cuts()`), including the overlapped second image.
 - `audio-espera.txt`: the game thread waits for the audio mixer again.
+- `sin-hud-gpu.txt`: the top in-game HUD stays in engine A's CPU planes
+  (BUILD 164) instead of GPU quads over an OBJ atlas (`ds2d_hud.hpp`,
+  `SceneRenderer::draw_hud`). Receipts: `route_2d` bit 128 is the GPU HUD;
+  `fallback_2d` bit 30 a CPU HUD in play, bits 16-23 its `ds2d::HudRefusal`
+  and bits 24-28 the atlas's `ObjRefusal` bits 9-13.
 
 ## Checks
 

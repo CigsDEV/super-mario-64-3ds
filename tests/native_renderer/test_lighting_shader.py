@@ -1,6 +1,7 @@
 """Actual lighting assembly versus independent wide-integer vertex equations."""
 from pathlib import Path
-import math,random,re,subprocess,sys,unittest
+import math,random,re,sys,unittest
+from host_probe import run_probe
 from test_fixed_uv_shader import f24
 ROOT=Path(__file__).resolve().parents[2]
 
@@ -120,7 +121,8 @@ def pack_lines(records):
     return ''.join(' '.join(map(str,[*c['matrix'],*c['material'],c['mask'],int(c['table']),1,*[v for d,r,k in c['lights'] for v in (*d,*r,k)],*c['shininess']]))+'\n' for c in records)
 class LightingShaderTests(unittest.TestCase):
     def test_actual_assembly_integer_lighting(self):
-        records=cases();out=subprocess.run([PACKER],input=pack_lines(records),text=True,stdout=subprocess.PIPE,check=True).stdout.splitlines()
+        records=cases()
+        out=run_probe(PACKER, pack_lines(records))
         self.assertEqual(len(out),len(records));shader=program()
         for i,(c,line) in enumerate(zip(records,out)):
             actual=execute(shader,c['normal'],list(map(float,line.split())))
@@ -130,7 +132,7 @@ class LightingShaderTests(unittest.TestCase):
         # hide a normal error. Exercise negative carries and the signed11 wrap.
         records=cases(4096)
         for c in records:c['mask']=1;c['table']=False
-        lines=subprocess.run([PACKER],input=pack_lines(records),text=True,stdout=subprocess.PIPE,check=True).stdout.splitlines()
+        lines=run_probe(PACKER, pack_lines(records))
         shader=program()
         for i,(c,line) in enumerate(zip(records,lines)):
             expected=tuple(signed(sum(c['normal'][k]*c['matrix'][k*3+j] for k in range(3))>>12,11) for j in range(3))
@@ -139,7 +141,7 @@ class LightingShaderTests(unittest.TestCase):
     def test_toon_lookup_after_lighting(self):
         records=cases(128)
         for c in records:c['table']=False;c['material'][2]=0
-        lines=subprocess.run([PACKER],input=pack_lines(records),text=True,stdout=subprocess.PIPE,check=True).stdout.splitlines()
+        lines=run_probe(PACKER, pack_lines(records))
         shader=program();table=[(i,31-i,(i*7)%32) for i in range(32)]
         for c,line in zip(records,lines):
             packed=list(map(float,line.split()));packed[-128:]=[v for rgb in table for v in (*rgb,0)]

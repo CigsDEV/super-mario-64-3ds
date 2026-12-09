@@ -1,6 +1,6 @@
 """Native CPU colour versus the independent wide-integer and f24 GPU oracles."""
-import subprocess
 import sys
+from host_probe import run_probe
 from test_lighting_shader import cases,reference,program,execute,pack_lines
 
 records=cases(8192)
@@ -13,9 +13,9 @@ for c in records:
     values=[*c['matrix'],*c['material'],c['mask'],int(c['table']),int(c['toon']),int(c['grey']),
         *[v for d,r,k in c['lights'] for v in (*d,*r,k)],*c['shininess'],*c['toon_table'],*c['normal']]
     lines.append(' '.join(map(str,values)))
-actual=subprocess.run([sys.argv[1]],input='\n'.join(lines)+'\n',text=True,capture_output=True,check=True).stdout.splitlines()
+actual=run_probe(sys.argv[1], '\n'.join(lines)+'\n')
 assert len(actual)==len(records)
-packed=subprocess.run([sys.argv[2]],input=pack_lines(records),text=True,capture_output=True,check=True).stdout.splitlines()
+packed=run_probe(sys.argv[2], pack_lines(records))
 shader=program()
 for i,(c,line,gpu) in enumerate(zip(records,actual,packed)):
     expected=reference(c)

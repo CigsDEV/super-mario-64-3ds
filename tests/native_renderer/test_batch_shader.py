@@ -1,7 +1,9 @@
 """Execute the actual two short entries with f24 inputs and each palette slot."""
 import random
 import re
+import sys
 from pathlib import Path
+from host_probe import run_probe
 from test_fixed_uv_shader import f24
 from test_lighting_shader import program
 
@@ -59,13 +61,12 @@ for sample in range(256):
 print('PASS:2048 actual shader executions, all8 matrix selectors, perspective/UV/tint f24 parity')
 
 # Execute the actual signed16 uniform-palette transform and shared lighting body.
-import subprocess,sys
 from test_lighting_shader import cases,pack_lines,execute as lighting_execute,reference as lighting_reference,signed
 records=cases(4096)
 for i,c in enumerate(records):
     c['matrix']=[signed(v,16) for v in c['matrix']];c['table']=False
     if i<16:c['matrix']=[(-32768,-32767,-4097,-4096,-65,-64,-1,0,1,63,64,4095,4096,32766,32767)[(i+j)%15] for j in range(9)]
-lines=subprocess.run([sys.argv[1]],input=pack_lines(records),text=True,stdout=subprocess.PIPE,check=True).stdout.splitlines()
+lines=run_probe(sys.argv[1], pack_lines(records))
 shader=program();attrs=program(root/'batch.v.pica')
 combined=({**shader[0],**attrs[0]},{**shader[1],**attrs[1]})
 for i,(c,line) in enumerate(zip(records,lines)):

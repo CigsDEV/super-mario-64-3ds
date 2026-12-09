@@ -9,7 +9,8 @@ import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tools'))
 from native_renderer.texture_sequence import bind,prepare,SourceError,NO_TEXTURE
 from native_renderer.cook_model import cook
-from native_renderer.animation_profiles import DEFAULT,ROOT
+from native_renderer.animation_profiles import DEFAULT
+from native_renderer.audit_models import ROOT
 from test_model_audit import packed
 
 

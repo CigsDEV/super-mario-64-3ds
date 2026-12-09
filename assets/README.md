@@ -6,9 +6,13 @@ code. No ROM, prepared gameplay archive, firmware or process-memory capture
 belongs here.
 
 - `icons/mario-yellow-approved.png`: approved CIA/3DSX application icon.
-- `banners/approved-logo-v2/`: approved modeled logo, editable scene/tools,
-  native runtime export and package preview. The owner's raw tracing
-  reference and duplicate/abandoned revisions remain local.
+- `banners/super-mario-64-3ds/`: HOME banner used for CIA packaging since
+  2026-12-08: the modeled logo only, static (no star, no animation), with its
+  Blender scene, GLB, CGFX, BNR and 400×240 preview. `estrella-home/` holds
+  the discarded rotating-star variant.
+- `banners/approved-logo-v2/`: previous modeled logo, replaced by the one
+  above. The owner's raw tracing reference and duplicate/abandoned revisions
+  remain local.
 - `ui/`: generated/native interface sprites, font atlases and their metadata.
   The original font silhouettes and approved retail UI retain Nintendo
   attribution. Some regeneration tools additionally need private extracted

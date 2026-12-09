@@ -410,12 +410,14 @@ Error SceneProducer::capture_shadow(const ModelComponents& model,const Matrix4x3
 bool SceneProducer::submit_shadow(const ModelComponents& model,const Matrix4x3* matrix,unsigned shape,void* user) noexcept {
     if(!user)return false;
     auto& producer=*static_cast<SceneProducer*>(user);
+    if(producer.hidden_)return true;
     // A volume that cannot be drawn costs its shadow, not the image.
     producer.capture_shadow(model,matrix,shape);return true;
 }
 bool SceneProducer::submit(const ModelBindings& bindings,const ModelComponents& model,const Matrix4x3* matrix,const Vector3* scale,void* user) noexcept {
     if(!user)return false;
     auto& producer=*static_cast<SceneProducer*>(user);
+    if(producer.hidden_)return true;
     const auto error=producer.capture(bindings,model,matrix,scale);producer.frame_->invalidate(error);return error==Error::none;
 }
 }

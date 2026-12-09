@@ -15,6 +15,217 @@ ANCHOR='    # Only the game executable supplies the original SDK transfer entry 
 MARKER='    # SM64DS fresh native model producer: explicit runtime installation required.\n'
 
 
+def native_background_compose(text, header):
+    """Specialize the retail compositor for the native GPU's transparent BG0 input."""
+    signature = 'static void compose_candidates(PpuPreparedCandidates candidates,const Framebuffer& geometry,\n'
+    begin = text.index(signature)
+    end = text.index('\nvoid ppu_compose_prepared(', begin)
+    core = text[begin:end]
+    if core.count('geometry.px[y][x]') != 3:
+        raise ValueError('PPU geometry samples changed')
+    body = core.replace(signature, 'template<class GeometryPixel>\nstatic void compose_pixels(PpuPreparedCandidates candidates,GeometryPixel geometry_pixel,\n')
+    body = body.replace('geometry.px[y][x]', 'geometry_pixel(y,x)')
+    ordinary = core[:core.index(' {') + 2] + '''
+    compose_pixels(candidates,[&geometry](int y,int x){return geometry.px[y][x];},
+                   output,master,rx0,rx1,ry0,ry1);
+}
+'''
+    text = text[:begin] + body + ordinary + text[end:]
+    start = text.index('void ppu_compose_candidates(PpuPreparedCandidates candidates,')
+    cut = text.index('    // minigames-30fps-min: windowless planes + binary window cut.', start)
+    end = text.index('\n}', cut) + 2
+    public = text[start:cut]
+    text = (text[:start] + 'static void apply_window_cut(PpuPreparedCandidates candidates,Framebuffer& output) {\n'
+            + text[cut:end] + '\n' + public + '''    apply_window_cut(candidates,output);
+}
+void ppu_compose_2d_base(PpuPreparedCandidates candidates,Framebuffer& output) {
+    compose_pixels(candidates,[](int,int){return 0u;},output,false,0,SCREEN_W,0,SCREEN_H);
+    apply_window_cut(candidates,output);
+}''' + text[end:])
+    decl = 'void ppu_compose_candidates(PpuPreparedCandidates candidates,const Framebuffer& geometry,'
+    if header.count(decl) != 1:
+        raise ValueError('PPU composition interface changed')
+    return text, header.replace(decl, 'void ppu_compose_2d_base(PpuPreparedCandidates candidates,Framebuffer& output);\n' + decl)
+
+
+def candidate_change_patch(text, header):
+    """BUILD160: the pixels the last engine preparation changed, for the bridge.
+
+    A HUD digit used to recompose and re-upload the whole 256x192 top plane
+    (24-26 ms on the Old 3DS). The PPU already knows the changed rectangle of
+    each cache miss (ObjIncremental, the same box its own CPU resolve uses).
+    The bridge may recompose only that rectangle when it composed exactly the
+    generation this one was derived from (base) under the same composition
+    state. Composition reads only its own pixel, so the result is identical.
+    """
+    anchor = 'void ppu_prepared_cache_stats(uint64_t& hits,uint64_t& misses){'
+    if text.count(anchor) != 1 or text.count('void ppu_compose_2d_base(PpuPreparedCandidates candidates,Framebuffer& output) {') != 1:
+        raise ValueError('PPU candidate cache interface changed')
+    body = """// BUILD160: the change of the last preparation of a raw candidate view.
+// identity=nullptr: unknown (the consumer recomposes everything).
+PpuCandidateChange ppu_candidate_change(Engine eng,const PpuPreparedCandidates& view){
+    PpuCandidateChange out{};
+    const auto& cache=*prepared_cache[eng];const auto& scene=cache.scene;
+    if(!cache.valid || cache.plane_overflow || !cache.plane_generation || !cache.incremental.valid)return out;
+    if(&view.front!=&scene.front || &view.back!=&scene.back || scene.resolved || scene.blank || scene.has_windows)return out;
+    if(view.front_layer()!=scene.front_layer || view.back_layer()!=scene.back_layer || view.front_obj_alpha()!=scene.front_obj_alpha)return out;
+    out.identity=&cache;out.generation=cache.plane_generation;out.base=cache.dirty_base;
+    out.x0=cache.rx0;out.x1=cache.rx1;out.y0=cache.ry0;out.y1=cache.ry1;out.encoded=scene.front_alpha_encoded;
+    if(out.x0<0)out.x0=0;if(out.y0<0)out.y0=0;if(out.x1>SCREEN_W)out.x1=SCREEN_W;if(out.y1>SCREEN_H)out.y1=SCREEN_H;
+    if(out.x0>=out.x1 || out.y0>=out.y1){out.x0=out.x1=out.y0=out.y1=0;}
+    return out;
+}
+"""
+    text = text.replace(anchor, body + anchor)
+    tail = 'void ppu_compose_2d_base(PpuPreparedCandidates candidates,Framebuffer& output) {'
+    text = text.replace(tail, """// BUILD160: ppu_compose_2d_base restricted to a rectangle (no window cut).
+void ppu_compose_2d_base_rect(PpuPreparedCandidates candidates,Framebuffer& output,int x0,int x1,int y0,int y1) {
+    if(x0<x1 && y0<y1)compose_pixels(candidates,[](int,int){return 0u;},output,false,x0,x1,y0,y1);
+}
+""" + tail)
+    decl = 'void ppu_compose_2d_base(PpuPreparedCandidates candidates,Framebuffer& output);\n'
+    if header.count(decl) != 1:
+        raise ValueError('PPU 2D base declaration missing')
+    return text, header.replace(decl, decl + """// BUILD160: rectangle [x0,x1)x[y0,y1) of the planes that differ from
+// generation base (prepared from the same cache way, identity). Unknown when
+// identity is null; an empty rectangle means nothing changed.
+struct PpuCandidateChange {const void* identity=nullptr;uint64_t generation=0,base=0;int x0=0,x1=SCREEN_W,y0=0,y1=SCREEN_H;bool encoded=false;};
+PpuCandidateChange ppu_candidate_change(Engine eng,const PpuPreparedCandidates& view);
+void ppu_compose_2d_base_rect(PpuPreparedCandidates candidates,Framebuffer& output,int x0,int x1,int y0,int y1);
+""")
+
+
+NATIVE_MAP_TONE_MARK = '// BUILD163 native_map_tone_patch'
+
+
+def native_map_tone_patch(text, header):
+    """BUILD163: the bottom map stays native under a BLDCNT brightness effect.
+
+    Pause, the star and course-clear dims (every shown BG and the backdrop,
+    BLDY 7 down) and the wipes (0x3f) made ppu_prepare_native_affine refuse,
+    so engine B went to the CPU bridge: 23.9-27.7 ms of update plus 6-13 ms
+    of bridge on the Old 3DS (BUILD162 tour, route_2d 10). The decision of
+    source/native_renderer/ds2d_tone.hpp admits the effect when one screen
+    tone reproduces it (every shown BG and the backdrop are first targets);
+    the compositor draws that tone with its master-brightness quad. The
+    native consumer's descriptor no longer records the effect (it is not
+    applied by the planes), so a pause does not rebuild the map raster.
+    The last refusal is kept as ds2d::MapRefusal bits for the receipts.
+    """
+    if NATIVE_MAP_TONE_MARK in text:
+        raise ValueError('native_map_tone_patch applied twice')
+
+    def once(source, anchor, replacement):
+        if source.count(anchor) != 1:
+            raise ValueError('PPU native map tone contract changed: ' + anchor[:70])
+        return source.replace(anchor, replacement, 1)
+
+    ns = 'sm64ds::render::ds2d::'
+    text = once(text, '#include "ntr/ppu.h"\n',
+                '#include "ntr/ppu.h"\n#include "platform/3ds/native_renderer/ds2d_tone.hpp"\n')
+    # gpu_affine_candidates: a brightness target overlay is fine for the
+    # native consumer (the tone covers it); the effect is not in its planes.
+    text = once(text, '        if((mode==2 || mode==3) && ((scene.blend>>overlay_bg[k])&1))return std::nullopt;',
+                '        if((mode==2 || mode==3) && ((scene.blend>>overlay_bg[k])&1) && !native_affine_consumer)return std::nullopt;')
+    text = once(text, '    if((mode==2 || mode==3) && (((scene.blend>>only)&1) || (scene.blend&0x20))){',
+                '    if((mode==2 || mode==3) && !native_affine_consumer && (((scene.blend>>only)&1) || (scene.blend&0x20))){')
+    signature = ('bool ppu_prepare_native_affine(Engine eng,Framebuffer& foreground,PpuGpuAffineLayer& layer,Framebuffer* behind){\n'
+                 '    if(eng!=ENGINE_B)return false;')
+    text = once(text, signature, NATIVE_MAP_TONE_MARK + f''': tone and refusal of the last publication.
+static {ns}ScreenTone native_affine_tone_state{{}};static uint32_t native_affine_refusal_bits=0;
+bool ppu_native_affine_tone(int& brightness,bool& approximate){{
+    brightness=native_affine_tone_state.brightness;approximate=native_affine_tone_state.obj_approximate;
+    return native_affine_tone_state.admitted;
+}}
+uint32_t ppu_native_affine_refusal(){{return native_affine_refusal_bits;}}
+bool ppu_prepare_native_affine(Engine eng,Framebuffer& foreground,PpuGpuAffineLayer& layer,Framebuffer* behind){{
+    native_affine_tone_state={{}};native_affine_refusal_bits=0;
+    if(eng!=ENGINE_B){{native_affine_refusal_bits={ns}refuse_engine;return false;}}''')
+    text = once(text, '    if((disp&0xe080)||((disp>>16)&3)!=1||((blend>>6)&3)>1)return false;',
+                f'    if((disp&0xe080)||((disp>>16)&3)!=1){{native_affine_refusal_bits={ns}refuse_display;return false;}}')
+    text = once(text, '    if(map_priority==4)return false;',
+                f'    if(map_priority==4){{native_affine_refusal_bits={ns}refuse_no_map;return false;}}')
+    text = once(text, '            if((((a0>>10)&3)!=0&&((blend>>8)&overlay_mask))||((a2>>10)&3)>map_priority)return false;',
+                f'            if((((a0>>10)&3)!=0&&((blend>>8)&overlay_mask))||((a2>>10)&3)>map_priority){{native_affine_refusal_bits={ns}refuse_obj;return false;}}')
+    text = once(text, '    native_affine_consumer=true;native_affine_layers=behind!=nullptr;',
+                f'''    if(((blend>>6)&3)>1){{
+        native_affine_tone_state={ns}brightness_tone(disp,blend,rd16(em.reg_base+0x54),count!=0,semi||bitmap);
+        if(!native_affine_tone_state.admitted){{native_affine_refusal_bits=native_affine_tone_state.refusal;return false;}}
+    }}
+    native_affine_consumer=true;native_affine_layers=behind!=nullptr;''')
+    text = once(text, '    if(!view||!view->gpu_affine)return false;',
+                f'    if(!view||!view->gpu_affine){{native_affine_tone_state={{}};native_affine_refusal_bits={ns}refuse_view;return false;}}')
+    declaration = 'bool ppu_prepare_native_affine(Engine,Framebuffer& foreground,PpuGpuAffineLayer&,Framebuffer* behind=nullptr);'
+    if header.count(declaration) != 1:
+        raise ValueError('PPU native map declaration missing')
+    header = header.replace(declaration, declaration + '''
+// BUILD163: the BLDCNT brightness the last native map publication admitted
+// (drawn as a screen tone; approximate: it also covers OBJ the DS leaves
+// alone). False after a refusal. The refusal's ds2d::MapRefusal bits.
+bool ppu_native_affine_tone(int& brightness,bool& approximate);
+uint32_t ppu_native_affine_refusal();''', 1)
+    return text, header
+
+
+NATIVE_MAP_OBJECTS_MARK = '// BUILD164 native_map_objects_patch'
+
+
+def native_map_objects_patch(text, header):
+    """BUILD164: the bottom map's sprites as GPU quads (after native_map_tone_patch).
+
+    ppu_prepare_native_affine drew every OBJ of the minimap (player head,
+    arrow, star and coin icons) into the 256x192 foreground/behind planes on
+    the CPU, and a change uploaded their bands: 0.3-1 ms per change on the
+    Old 3DS. When the runtime sets ntr::ppu_native_objects_hook, the
+    publication hands it the OBJ inputs (sm64ds::render::ds2d::ObjFrame) and
+    where the sprites lie against the BGs; when the hook takes them (the
+    runtime's ObjCellAtlas places them as quads, ds2d_textures.hpp), the
+    planes keep their BG base only. A refusal leaves the BUILD163 planes.
+    The hook is declared by its consumer (no header change), weakly, so a
+    runtime links with a PPU generated without this patch.
+    """
+    if NATIVE_MAP_OBJECTS_MARK in text:
+        raise ValueError('native_map_objects_patch applied twice')
+    if NATIVE_MAP_TONE_MARK not in text:
+        raise ValueError('native_map_objects_patch needs native_map_tone_patch')
+
+    def once(source, anchor, replacement):
+        if source.count(anchor) != 1:
+            raise ValueError('PPU native map objects contract changed: ' + anchor[:70])
+        return source.replace(anchor, replacement, 1)
+
+    text = once(text, '#include "platform/3ds/native_renderer/ds2d_tone.hpp"\n',
+                '#include "platform/3ds/native_renderer/ds2d_tone.hpp"\n#include "platform/3ds/native_renderer/ds2d_objects.hpp"\n')
+    tone = NATIVE_MAP_TONE_MARK + ': tone and refusal of the last publication.\n'
+    text = once(text, tone, NATIVE_MAP_OBJECTS_MARK + ": the consumer of this publication's sprites (null: the planes).\n"
+                'bool (*ppu_native_objects_hook)(const sm64ds::render::ds2d::ObjFrame&)=nullptr;\n' + tone)
+    text = once(text, '    unsigned map_priority=4,overlay_mask=0;\n',
+                '    unsigned map_priority=4,overlay_mask=0,overlay_min=4,overlay_max=0;\n')
+    text = once(text, '        else if(c.enabled)overlay_mask|=1u<<bg;}\n',
+                '        else if(c.enabled){overlay_mask|=1u<<bg;overlay_min=std::min(overlay_min,unsigned(c.priority));'
+                'overlay_max=std::max(overlay_max,unsigned(c.priority));}}\n')
+    serial = ('    const uint64_t serial=cuts?native_affine_obj_serial(oam,disp,blend,alpha,drawn,count,bitmap,'
+              'semi&&!obj_alpha,extended,&map,view->background_generation):0;\n')
+    text = once(text, serial, serial.replace('const uint64_t serial=', 'const uint64_t obj_serial_live=') + """\
+    // BUILD164: the sprites as GPU quads. Taken: the planes are drawn from
+    // no sprite (their boxes are restored to the base, then nothing is
+    // drawn) and keyed by no serial, so a later refusal redraws them.
+    bool objects_taken=false;
+    if(ppu_native_objects_hook&&cuts&&fast_obj&&!bitmap&&count){
+        sm64ds::render::ds2d::ObjFrame objects{};
+        objects.oam=oam;objects.dispcnt=disp;objects.drawn=drawn;objects.count=count;
+        objects.vram=static_cast<const uint8_t*>(host_ptr(0x06600000));objects.vram_mask=0x1ffffu;
+        objects.palette=static_cast<const uint16_t*>(host_ptr(0x05000600));
+        objects.split=split;objects.overlay=map.overlay!=nullptr;objects.overlay_blended=map.overlay&&map.gpu_alpha;
+        objects.overlay_min=overlay_min;objects.overlay_max=overlay_max;objects.obj_alpha=obj_alpha;objects.serial=obj_serial_live;
+        objects_taken=ppu_native_objects_hook(objects);
+    }
+    if(objects_taken)count=0;
+    const uint64_t serial=objects_taken?0:obj_serial_live;
+""")
+    return text, header
+
+
 def dialogue_ppu_patch(text):
     overlay=' return a==0x04001000u?native_lower::lower_dispcnt(value,native_lower_engine_b()):value;'
     plain='inline uint32_t rd32(uint32_t a) { return *static_cast<volatile uint32_t *>(host_ptr(a)); }'
@@ -244,6 +455,9 @@ def fixed_cadence_patch(clock, cadence):
          '    clock.reset();last_frame=observed_cycles=cycle_frames=0;'),
         ('svcGetSystemTick(),last_frame);', 'svcGetSystemTick(),last_frame,!fixed_timeline);'),
         ('    if(catch_up && enabled){', '    if(catch_up && enabled && !fixed_timeline){'),
+        ('        const auto target=start+wait;',
+         '        // A preemption after event() already spent part of the native wait.\n'
+         '        const auto target=fixed_timeline?decision.target:start+wait;'),
         ('    return configured && enabled && catch_up && clock && debt_ticks>frame_ticks/2;',
          '    if(!configured || !enabled || !catch_up || !clock)return false;\n'
          '    if(fixed_timeline){const auto now=svcGetSystemTick();return now>clock->target() && now-clock->target()>frame_ticks/2;}\n'
@@ -681,7 +895,7 @@ def cadence_stall_patch(cadence):
         '    late_ticks+=decision.lateness;\n'
         '    {static const bool keep_stalls=std::getenv("PLAYER_CADENCE_KEEP_STALLS")!=nullptr;\n'
         '     const uint64_t display=SYSCLOCK_ARM11*560190ull/33513982ull;\n'
-        '     if(fixed_timeline && catch_up && enabled && !keep_stalls && decision.lateness>6*display){\n'
+        '     if(fixed_timeline && enabled && !keep_stalls && decision.lateness>6*display){\n'
         '        const uint64_t forgive=decision.lateness-2*display;\n'
         '        if(!clock->postpone(forgive))fail("stall timeline overflow");\n'
         '        clock_started_tick+=forgive;forgiven_ticks+=forgive;++forgiven_stalls;\n'
@@ -845,6 +1059,10 @@ def runtime_patches(output):
     patches[paths[4]]=ppu_bug_fixes_patch(patches[paths[4]])
     patches[paths[4]],patches[paths[8]]=gpu_alpha_patch(patches[paths[4]],patches[paths[8]])
     patches[paths[4]],patches[paths[8]]=gpu_layers_patch(patches[paths[4]],patches[paths[8]])
+    patches[paths[4]],patches[paths[8]]=native_background_compose(patches[paths[4]],patches[paths[8]])
+    patches[paths[4]],patches[paths[8]]=candidate_change_patch(patches[paths[4]],patches[paths[8]])
+    patches[paths[4]],patches[paths[8]]=native_map_tone_patch(patches[paths[4]],patches[paths[8]])
+    patches[paths[4]],patches[paths[8]]=native_map_objects_patch(patches[paths[4]],patches[paths[8]])
     return patches
 
 

@@ -58,6 +58,12 @@ struct SceneView {
     Matrix shadow_projection{}; // view to clip, valid when shadows != 0
     DsFog fog{};                // fog experiment: registers and the image's view to clip
     Matrix fog_projection{};
+    // BUILD168 stereo: clip w of the zero-parallax plane and clip w per view
+    // unit of the image's camera (0 = unknown: everything at infinite depth).
+    float stereo_screen_w=0,stereo_unit_w=0;
+    // BUILD169: the image's window-depth mapping, clip z = a*w + b (ds_fog.hpp
+    // FogDepth), so the renderer turns a depth sample p into w = -b/(p+a).
+    float stereo_depth_a=0,stereo_depth_b=0;
 };
 struct QuadStorage {
     Vertex* vertex=nullptr;std::size_t vertices=0;
@@ -95,6 +101,7 @@ public:
     Error append_shadow(const ShadowVolume&,const Matrix& view_to_clip) noexcept;
     // Fog experiment: the DS fog registers of this image and its projection.
     Error fog(const DsFog&,const Matrix& view_to_clip) noexcept;
+    Error stereo_depth(float screen_w,float unit_w,float depth_a=0,float depth_b=0) noexcept;
     std::size_t captured_shadows() const noexcept {return used_shadows_;}
     NormalVertex* skin_workspace(std::size_t& capacity) noexcept {capacity=skin_capacity_-used_skin_;return skin_?skin_+used_skin_:nullptr;}
     std::size_t captured_skin_vertices() const noexcept {return used_skin_;}
@@ -152,5 +159,7 @@ private:
     DsFog fog_{};
     Matrix fog_projection_{};
     std::size_t used_shadows_=0;
+    float stereo_screen_w_=0,stereo_unit_w_=0; // BUILD168, appended
+    float stereo_depth_a_=0,stereo_depth_b_=0; // BUILD169, appended
 };
 }

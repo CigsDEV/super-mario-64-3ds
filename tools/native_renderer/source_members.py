@@ -9,9 +9,11 @@ import struct
 try:
     from .audit_models import SourceError, span, u32
     from .texture_sequence import string
+    from .ndsrom import NARC, decompress_code, decompress_lz10
 except ImportError:
     from audit_models import SourceError, span, u32
     from texture_sequence import string
+    from ndsrom import NARC, decompress_code, decompress_lz10
 
 
 @dataclass(frozen=True)
@@ -38,9 +40,7 @@ def menu_member(rom, index, *, decompress=False):
             raise SourceError('Menu member path missing from ROM')
         data = bytes(rom.files[identity])
     else:
-        import ndspy.codeCompression
-        import ndspy.narc
-        image = ndspy.codeCompression.decompress(rom.arm9)
+        image = decompress_code(rom.arm9)
         ranges = []
         for slot in range(13):
             row = span(image, 0x0208ecf4-rom.arm9RamAddress+slot*20, 20)
@@ -56,7 +56,7 @@ def menu_member(rom, index, *, decompress=False):
         identity = rom.filenames.idOf(archive)
         if identity is None or not 0 <= identity < len(rom.files):
             raise SourceError('Original menu archive missing')
-        container = ndspy.narc.NARC(bytes(rom.files[identity]))
+        container = NARC(bytes(rom.files[identity]))
         if len(container.files) != end-first:
             raise SourceError('Archive member count differs from original range')
         item = handle-first
@@ -69,12 +69,11 @@ def menu_member(rom, index, *, decompress=False):
         raise SourceError('Menu member size bound')
     digest = hashlib.sha256(data).hexdigest()
     if decompress:
-        import ndspy.lz10
         if len(data) < 4 or data[0] != 0x10 or not 0 < int.from_bytes(data[1:4], 'little') <= 16*1024*1024:
             raise SourceError('Reviewed raw LZ10 menu member expected')
         expected = int.from_bytes(data[1:4], 'little')
         try:
-            data = bytes(ndspy.lz10.decompress(data))
+            data = decompress_lz10(data)
         except (ValueError, IndexError, struct.error) as error:
             raise SourceError('Truncated menu member compression') from error
         if len(data) != expected:

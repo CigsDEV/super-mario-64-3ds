@@ -8,6 +8,7 @@
 #include "native_uniforms.hpp"
 #include "perf_switch.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -52,6 +53,13 @@ public:
         : total_(total), enabled_(enabled), start_(enabled ? svcGetSystemTick() : 0) {}
     ~Timed() { if (enabled_) total_ += svcGetSystemTick()-start_; }
 };
+// BUILD179: completion ticks of command lists (GSP event thread, one writer).
+constexpr std::uint32_t kP3dRing=64;
+std::uint64_t p3d_tick[kP3dRing];std::uint32_t p3d_count=0;
+void profile_p3d(void*){
+    const auto n=__atomic_load_n(&p3d_count,__ATOMIC_RELAXED);
+    p3d_tick[n%kP3dRing]=svcGetSystemTick();__atomic_store_n(&p3d_count,n+1,__ATOMIC_RELEASE);
+}
 }
 Error Citro3DBackend::init(const void* bytes, std::size_t count, std::size_t budget, bool timings,bool prefer_affine) noexcept {
     if (ready_) return reject(Error::invalid_phase);
@@ -177,6 +185,9 @@ Error Citro3DBackend::init(const void* bytes, std::size_t count, std::size_t bud
         unsigned(cuts_),unsigned(raw_state_));
     const auto* fence=std::getenv("SM64DS_NATIVE_PRESENT_FENCE");
     present_fence_=!fence||*fence!='0';
+    {const auto* e=std::getenv("SM64DS_PARTIAL_CLEAR");partial_clear_=!e||*e!='0';} // BUILD180
+    {const auto* passes=std::getenv("SM64DS_GPU_PASSES");profile_=passes&&*passes=='1';
+     if(profile_){gspSetEventCallback(GSPGPU_EVENT_P3D,profile_p3d,nullptr,false);std::printf("Native GPU pass profile: on\n");}}
     std::printf("Native LCD pacing: pendingSwapFence=%u\n",unsigned(present_fence_));
     program_cache_valid_=true;ready_ = true; return Error::none;
 }
@@ -191,6 +202,56 @@ bool C3Di_SplitFrame(u32** buffer,u32* words);
 namespace {
 constexpr std::size_t overlap_words=256*1024/4; // same capacity as C3D_Init
 gxCmdQueue_s* sdk_queue() noexcept {return reinterpret_cast<gxCmdQueue_s*>(__C3D_Context);}
+}
+void Citro3DBackend::profile_push() noexcept {
+    if(profile_count_>=kProfileLists){profile_valid_=false;return;}
+    profile_list_[profile_count_++]={profile_label_,svcGetSystemTick(),std::uint32_t(stats_.draws-profile_draws_),
+        std::uint32_t(stats_.triangles-profile_triangles_),profile_w_,profile_h_};
+    profile_draws_=stats_.draws;profile_triangles_=stats_.triangles;
+}
+void Citro3DBackend::profile_label(const char* label) noexcept {
+    if(!profile_||overlap_||!label)return;
+    // A split needs a queue entry; keep room for clears, the last list and the LCD copies.
+    if(state_.can_draw()&&gpuCmdBufOffset&&sdk_queue()->numEntries+10u<sdk_queue()->maxEntries){
+        profile_push();C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    }
+    profile_label_=label;
+}
+void Citro3DBackend::profile_collect() noexcept {
+    // The previous image's lists all completed (FrameBegin drained the queue
+    // and its LCD copies ran after the last list).
+    const auto now=__atomic_load_n(&p3d_count,__ATOMIC_ACQUIRE);
+    const bool usable=profile_valid_&&profile_count_&&profile_count_<=kP3dRing&&now-profile_base_==profile_count_;
+    if(profile_count_&&!usable)++profile_skipped_;
+    if(usable){
+        constexpr double ms=1000.0/double(SYSCLOCK_ARM11);
+        std::uint64_t previous=profile_run_;double busy=0;
+        for(unsigned i=0;i<profile_count_;++i){const auto& l=profile_list_[i];
+            const auto done=p3d_tick[(profile_base_+i)%kP3dRing];
+            const auto start=std::max(previous,std::max(l.submit,profile_run_));
+            const double d=done>start?double(done-start)*ms:0.0;busy+=d;previous=std::max(previous,done);
+            // Key: label, size and the how-many-th list of that label/size in the image.
+            std::uint16_t k=0;for(unsigned j=0;j<i;++j)if(profile_list_[j].label==l.label&&profile_list_[j].w==l.w&&profile_list_[j].h==l.h)++k;
+            unsigned at=0;while(at<profile_sums_&&!(profile_sum_[at].label==l.label&&profile_sum_[at].w==l.w&&profile_sum_[at].h==l.h&&profile_sum_[at].k==k))++at;
+            if(at==profile_sums_){if(profile_sums_==kProfileLists)continue;profile_sum_[profile_sums_++]={l.label,l.w,l.h,k,0,0,0,0,0};}
+            auto& sum=profile_sum_[at];sum.sum+=d;sum.max=std::max(sum.max,d);sum.draws+=l.draws;sum.triangles+=l.triangles;++sum.n;
+        }
+        const double span=previous>profile_run_?double(previous-profile_run_)*ms:0.0;
+        profile_busy_+=busy;profile_busy_max_=std::max(profile_busy_max_,busy);profile_wait_+=span>busy?span-busy:0.0;
+        profile_copies_+=C3D_GetDrawingTime();++profile_images_;
+    }
+    if(profile_images_>=300||(profile_images_&&profile_skipped_>=300)){
+        const double n=profile_images_;
+        std::printf("GPU passes: images=%u skipped=%u busy=%.2f/%.2f waitCpu=%.2f copies=%.2f |",profile_images_,profile_skipped_,
+            profile_busy_/n,profile_busy_max_,profile_wait_/n,profile_copies_/n);
+        for(unsigned i=0;i<profile_sums_;++i){const auto& x=profile_sum_[i];
+            std::printf(" %s%s%u %ux%u %.2f/%.2f d%llu t%llu n%u |",x.label,x.k?"#":"",x.k?unsigned(x.k):0u,unsigned(x.w),unsigned(x.h),
+                x.n?x.sum/x.n:0.0,x.max,(unsigned long long)(x.n?x.draws/x.n:0),(unsigned long long)(x.n?x.triangles/x.n:0),x.n);}
+        std::printf("\n");
+        profile_images_=profile_skipped_=profile_sums_=0;profile_busy_=profile_busy_max_=profile_wait_=profile_copies_=0;
+    }
+    profile_count_=0;profile_valid_=true;profile_base_=now;profile_label_="start";profile_w_=profile_h_=0;
+    profile_draws_=profile_triangles_=0;profile_run_=0;
 }
 bool Citro3DBackend::overlap_available() noexcept {
     if(overlap_checked_)return overlap_ok_;
@@ -211,6 +272,7 @@ Error Citro3DBackend::begin_overlapped() noexcept {
     stats_.live_vram_bytes=vram_;stats_.peak_vram_bytes=peak_vram_;
     // GX requests of this image (command lists, clears) are recorded, in
     // order; the SDK queue keeps running the first image meanwhile.
+    profile_valid_=false; // BUILD179: recorded lists run in another order
     overlap_queue_={};overlap_queue_.entries=overlap_entries_;overlap_queue_.maxEntries=32;
     GX_BindQueue(&overlap_queue_);
     GPUCMD_SetBuffer(overlap_buffer_,overlap_words,0);
@@ -318,6 +380,7 @@ Error Citro3DBackend::begin(bool pace) noexcept {
         const auto blocked_start=svcGetSystemTick();
         LockPriority boost(lock_priority_); // BUILD137: GX queue lock (see set_lock_priority)
         if (!C3D_FrameBegin(pace&&!present_fence_ ? C3D_FRAME_SYNCDRAW : 0)) return reject(Error::gpu_failure);
+        if(profile_)profile_collect(); // BUILD179: the previous image, now drained
         if(pace&&present_fence_)wait_present_fence();
         stats_.blocked_ticks+=svcGetSystemTick()-blocked_start;
         watch_stage(SM64DS_WATCH_WORKER_DRAW);
@@ -329,7 +392,9 @@ Error Citro3DBackend::begin(bool pace) noexcept {
         textures_.each([&](Texture h, TextureResource& r) { if(r.retired) destroy(h); });
         retirements_=false;
     }
-    stats_.previous_gpu_queue_ms = C3D_GetDrawingTime();
+    // BUILD176: an early-started image drew before FrameEnd; the SDK's clock
+    // then only saw its LCD copies, so the drawing time is added here.
+    stats_.previous_gpu_queue_ms = C3D_GetDrawingTime()+kick_gpu_ms_;kick_gpu_ms_=0.f;kicked_=false;
     active_colour_=nullptr;active_depth_=false;
     bound_mesh_ = {}; material_valid_ = matrix_valid_ = lighting_valid_ = general_uv_valid_ = vertex_material_valid_ = false;
     palette_matrix_valid_=palette_basis_valid_=0;lighting_cache_.invalidate();
@@ -657,6 +722,32 @@ Error Citro3DBackend::upload_map_image(const std::uint32_t* image,unsigned width
     if(R_FAILED(publish_for_gpu(resource->gpu.data,bytes)))return reject(Error::gpu_failure);
     stats_.texture_upload_bytes+=bytes;return Error::none;
 }
+Error Citro3DBackend::upload_map_rows(const std::uint32_t* image,unsigned width,unsigned height,unsigned y0,unsigned y1,Texture& handle) noexcept {
+    if(!ready_||!state_.can_mutate())return reject(Error::invalid_phase);
+    if(!image||!texture_dimensions(width,height)||width>512||height>512||(y0&7u)||(y1&7u)||y0>=y1||y1>height)return reject(Error::invalid_data);
+    auto* resource=handle?textures_.get(handle):nullptr;
+    if(!resource||resource->retired||resource->target||resource->gpu.width!=width||resource->gpu.height!=height)return reject(Error::stale_handle);
+    Timed time(stats_.upload_ticks,timings_);
+    // upload_map_image's texel order: texture row gy holds image row
+    // height-1-gy, 8x8 tiles in Morton order, tile rows contiguous.
+    static const auto order=[](){std::array<std::uint8_t,64> t{};
+        for(unsigned gy=0;gy<8;++gy)for(unsigned x=0;x<8;++x)
+            t[gy*8+x]=std::uint8_t((x&1)|((gy&1)<<1)|((x&2)<<1)|((gy&2)<<2)|((x&4)<<2)|((gy&4)<<3));
+        return t;}();
+    auto* tiled=static_cast<std::uint32_t*>(resource->gpu.data);
+    const unsigned tiles_x=width/8,first=height-y1,last=height-y0;
+    for(unsigned gy=first;gy<last;++gy){
+        const auto* row=image+std::size_t(height-1-gy)*width;
+        const auto* m=&order[(gy&7)*8];
+        auto* out=tiled+std::size_t(gy/8)*tiles_x*64;
+        for(unsigned tx=0;tx<tiles_x;++tx,row+=8,out+=64){
+            for(unsigned k=0;k<8;++k){const auto pixel=row[k];out[m[k]]=(pixel<<8)|(pixel>>24);}
+        }
+    }
+    const std::size_t offset=std::size_t(first)*width*4,bytes=std::size_t(last-first)*width*4;
+    if(R_FAILED(publish_for_gpu(static_cast<std::uint8_t*>(resource->gpu.data)+offset,bytes)))return reject(Error::gpu_failure);
+    stats_.texture_upload_bytes+=bytes;return Error::none;
+}
 Error Citro3DBackend::destroy(Mesh handle) noexcept {
     if (!ready_ || !state_.can_mutate()) return reject(Error::invalid_phase);
     auto* mesh = meshes_.get(handle);
@@ -745,8 +836,16 @@ Error Citro3DBackend::pass(C3D_RenderTarget* target, bool clear, std::uint32_t r
         target->used=true;C3D_SetFrameBuf(&target->frameBuf);
         C3D_SetViewport(0,0,target->frameBuf.width,target->frameBuf.height);
     }else{
+    if (profile_ && clear && state_.can_draw() && gpuCmdBufOffset) profile_push(); // BUILD179
     if (clear && state_.can_draw()) C3D_FrameSplit(GX_CMDLIST_FLUSH);
     if (!C3D_FrameDrawOn(target)) return reject(Error::gpu_failure);
+    profile_w_=std::uint16_t(target->frameBuf.width);profile_h_=std::uint16_t(target->frameBuf.height);
+    // BUILD176: from the first cleared pass the queue runs (FrameBegin has
+    // drained it, so the previous image's copies are done); later lists start
+    // as soon as they are split. Every upload is flushed when written and
+    // resources retire only at the next FrameBegin, so nothing the GPU reads
+    // changes under it. A no-op once the queue runs.
+    if (early_kick_ && clear){if(!kicked_){kicked_=true;kick_tick_=svcGetSystemTick();profile_run_=kick_tick_;}gxCmdQueueRun(sdk_queue());}
     }
     if(capture_.armed&&!overlap_)++capture_.passes; // BUILD135: a dump describes one normal frame
     // BUILD134: the first pass of an image states everything, as BUILD 133
@@ -755,8 +854,31 @@ Error Citro3DBackend::pass(C3D_RenderTarget* target, bool clear, std::uint32_t r
     state_.pass();
     if(area)C3D_SetViewport(area->x,area->y,area->width,area->height);
     active_colour_=target->frameBuf.colorBuf;active_depth_=target->frameBuf.depthBuf!=nullptr;
-    if (clear) C3D_RenderTargetClear(target,active_depth_?C3D_CLEAR_ALL:C3D_CLEAR_COLOR,
-        target->frameBuf.colorFmt==GPU_RB_RGB8?rgba>>8:rgba,0);
+    if (clear){
+        const std::uint32_t colour=target->frameBuf.colorFmt==GPU_RB_RGB8?rgba>>8:rgba;
+        // BUILD180: clear only the rows the pass draws. PICA puts a viewport
+        // shorter than the buffer in its high physical rows (scene_renderer
+        // draw_map_passes); the 3D scene uses 400 of the surface's 1024 rows
+        // and citro3d cleared all of them, colour and depth (2 MiB per eye,
+        // timed in each eye's scene pass by the BUILD179 profiler).
+        const auto& fb=target->frameBuf;
+        const bool partial=partial_clear_&&area&&area->x==0&&area->y==0&&area->width<=fb.width&&
+            area->height<fb.height&&area->height&&!(area->height&7u);
+        if(!partial)C3D_RenderTargetClear(target,active_depth_?C3D_CLEAR_ALL:C3D_CLEAR_COLOR,colour,0);
+        else{
+            static constexpr std::uint8_t colour_fill[5]={2,1,0,0,0},depth_fill[4]={0,0,1,2};
+            static constexpr std::uint8_t colour_bytes[5]={4,3,2,2,2},depth_bytes[4]={2,2,3,4};
+            const std::size_t skip=std::size_t(fb.height-area->height)*fb.width,used=std::size_t(area->height)*fb.width;
+            const unsigned cf=unsigned(fb.colorFmt)<5?unsigned(fb.colorFmt):0,df=unsigned(fb.depthFmt)<4?unsigned(fb.depthFmt):3;
+            auto* c0=static_cast<std::uint8_t*>(fb.colorBuf)+skip*colour_bytes[cf];
+            auto* c1=c0+used*colour_bytes[cf];
+            if(active_depth_){auto* d0=static_cast<std::uint8_t*>(fb.depthBuf)+skip*depth_bytes[df];auto* d1=d0+used*depth_bytes[df];
+                GX_MemoryFill(reinterpret_cast<u32*>(c0),colour,reinterpret_cast<u32*>(c1),BIT(0)|(colour_fill[cf]<<8),
+                              reinterpret_cast<u32*>(d0),0,reinterpret_cast<u32*>(d1),BIT(0)|(depth_fill[df]<<8));}
+            else GX_MemoryFill(reinterpret_cast<u32*>(c0),colour,reinterpret_cast<u32*>(c1),BIT(0)|(colour_fill[cf]<<8),nullptr,0,nullptr,0);
+            ++stats_.partial_clears;
+        }
+    }
     // Keep the last entry point across passes/frames. Rebinding the general
     // kernel here would force a redundant switch before every sprite pass.
     // Binding the program already bound made the SDK send its 12 constants
@@ -819,8 +941,13 @@ Error Citro3DBackend::draw_shadow(Mesh handle,const Matrix& mvp,bool mask,std::u
     Material material;material.blend=Blend::alpha;material.depth_write=false;
     material.cull=mask?Cull::front:Cull::back;
     shadow_stage_=mask?1:2;shadow_reference_=reference;
+    // BUILD175: the volumes' matrix is the bare projection (vertices in view
+    // space), which upload_matrix's skybox test cannot tell from the sky. The
+    // matrix is sent again around these draws so neither side reuses the
+    // other's stereo row.
+    matrix_valid_=false;
     const auto error=draw_impl(handle,material,mvp,0,0,nullptr,nullptr);
-    shadow_stage_=0;
+    shadow_stage_=0;matrix_valid_=false;
     return error;
 }
 void Citro3DBackend::upload_matrix(unsigned location,const Matrix& matrix) noexcept {
@@ -829,12 +956,29 @@ void Citro3DBackend::upload_matrix(unsigned location,const Matrix& matrix) noexc
         const auto& r=matrix.row[row];
         target[row]=FVec4_New(r[0],r[1],r[2],r[3]);
     }
-    if(eye_!=0){
-        // Horizontal is the second clip row on the portrait render target.
-        // Far geometry separates by 3.6 pixels per eye at full slider.
-        float x[4];
-        for(unsigned c=0;c<4;++c)x[c]=matrix.row[1][c]+eye_*(.018f*matrix.row[3][c]+.144f*matrix.row[2][c]);
-        target[1]=FVec4_New(x[0],x[1],x[2],x[3]);
+    if(stereo_gain_!=0){
+        // BUILD168 off-axis stereo on the horizontal clip row (row 1 on the
+        // portrait target): x += gain*(w - screen_w). In NDC that is
+        // gain*(1 - screen_w/w): zero on the screen plane, growing with the
+        // true view distance towards gain at infinity. It is linear in clip
+        // space, so clipping and depth stay exact. Orthographic draws (w does
+        // not follow depth) stay on the LCD plane.
+        const auto& w=matrix.row[3];
+        if(std::fabs(w[0])+std::fabs(w[1])+std::fabs(w[2])>0){
+            // Stage::Render centres the skybox on the camera: its origin lands
+            // on the eye (x = y = w = 0). It belongs at infinity, not at its
+            // small model radius.
+            // BUILD175: shadow volumes are excluded. Their bare projection
+            // matrix also has no translation; read as sky, each eye's volume
+            // moved as if at infinity (up to 6 px each way off the ground it
+            // darkens), so the two eyes saw different shadows.
+            const float near=.25f*stereo_unit_w_;
+            const bool sky=!shadow_stage_&&std::fabs(w[3])<near&&std::fabs(matrix.row[0][3])<near&&std::fabs(matrix.row[1][3])<near;
+            float x[4];
+            for(unsigned c=0;c<4;++c)x[c]=matrix.row[1][c]+stereo_gain_*w[c];
+            if(!sky)x[3]-=stereo_gain_*stereo_screen_w_;
+            target[1]=FVec4_New(x[0],x[1],x[2],x[3]);
+        }
     }
 }
 Error Citro3DBackend::draw_impl(Mesh handle,const Material& material,const Matrix& mvp,
@@ -1144,6 +1288,26 @@ Error Citro3DBackend::end() noexcept {
         if(capture_.word_count)std::memcpy(capture_.words,base,capture_.word_count*4);
         capture_.armed=false;capture_.complete=true;
     }
+    // BUILD176: the last draws go to the running queue; the GPU finishes
+    // them, then the queue stops so FrameEnd starts the LCD copies together.
+    // Added one by one to a running queue, the SDK's completion callback
+    // (which swaps) could run between two copies and show a half-copied
+    // image. This wait costs no throughput: the next FrameBegin waits for
+    // the same queue before building anything.
+    const bool was_kicked=kicked_;
+    if(kicked_){
+        if(profile_&&gpuCmdBufOffset)profile_push();
+        C3D_FrameSplit(GX_CMDLIST_FLUSH);
+        auto* queue=sdk_queue();const auto start=svcGetSystemTick();
+        watch_stage(SM64DS_WATCH_WORKER_GPU_WAIT);
+        const bool idle=gxCmdQueueWait(queue,-1); // bounded (hang_watchdog.cpp)
+        const auto done=svcGetSystemTick();
+        kick_gpu_ms_=float(double(done-kick_tick_)*1000.0/double(SYSCLOCK_ARM11));
+        stats_.blocked_ticks+=done-start;
+        if(timings_){stats_.wait_ticks+=done-start;stats_.submit_ticks-=done-start;}
+        if(idle)gxCmdQueueStop(queue);
+        kicked_=false;
+    }
     if(late_fence_){
         // The copy to the LCD buffer is queued by FrameEnd: the buffer it
         // writes is still on screen while the previous swap is pending.
@@ -1155,6 +1319,8 @@ Error Citro3DBackend::end() noexcept {
     // All mutated resources were explicitly flushed during upload. This flag
     // flushes commands and avoids a whole-linear-heap flush on every frame.
     watch_stage(SM64DS_WATCH_WORKER_SUBMIT);
+    // BUILD179: without an early start every list starts here.
+    if(profile_&&!was_kicked){if(gpuCmdBufOffset)profile_push();profile_run_=svcGetSystemTick();}
     {LockPriority boost(lock_priority_);C3D_FrameEnd(GX_CMDLIST_FLUSH);}
     return Error::none;
 }

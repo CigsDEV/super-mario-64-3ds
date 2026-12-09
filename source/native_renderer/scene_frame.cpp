@@ -16,6 +16,7 @@ Error SceneFrame::begin(std::uint64_t scene,std::uint64_t serial,SceneClear clea
        quads_.vertices>max_frame_quads*4||quads_.states>65536)return Error::invalid_data;
     if((image_capacity_&&!images_)||image_capacity_>ImageLayer::max_layers)return Error::invalid_data;
     used_quad_vertices_=used_quad_states_=used_images_=used_skin_=0;used_shadows_=0;fog_={};scene_order_=0;scene_screen_=Screen::top;
+    stereo_screen_w_=stereo_unit_w_=stereo_depth_a_=stereo_depth_b_=0;
     scene_=scene;serial_=serial;clear_=clear;used_occurrences_=used_parts_=0;lighting_.reset();failure_=Error::none;phase_=Phase::capturing;return Error::none;
 }
 Error SceneFrame::clear(SceneClear value) noexcept {
@@ -136,7 +137,7 @@ Error SceneFrame::acquire(SceneView& output) noexcept {
     if(phase_!=Phase::sealed)return Error::invalid_phase;
     output={occurrences_,parts_,used_occurrences_,used_parts_,scene_,serial_,lighting_.view(),clear_,
         quads_.vertex,quads_.state,used_quad_vertices_,used_quad_states_,images_,used_images_,scene_order_,scene_screen_,skin_,used_skin_,
-        shadows_.data(),used_shadows_,shadow_projection_,fog_,fog_projection_};phase_=Phase::consuming;return Error::none;
+        shadows_.data(),used_shadows_,shadow_projection_,fog_,fog_projection_,stereo_screen_w_,stereo_unit_w_,stereo_depth_a_,stereo_depth_b_};phase_=Phase::consuming;return Error::none;
 }
 Error SceneFrame::release() noexcept {
     if(phase_!=Phase::consuming&&phase_!=Phase::sealed)return Error::invalid_phase;
@@ -146,6 +147,12 @@ Error SceneFrame::fog(const DsFog& fog,const Matrix& view_to_clip) noexcept {
     if(phase_!=Phase::capturing)return Error::invalid_phase;
     if(!finite(view_to_clip)||fog.shift>15)return Error::invalid_data;
     fog_=fog;fog_projection_=view_to_clip;return Error::none;
+}
+Error SceneFrame::stereo_depth(float screen_w,float unit_w,float depth_a,float depth_b) noexcept {
+    if(phase_!=Phase::capturing)return Error::invalid_phase;
+    if(!std::isfinite(screen_w)||!std::isfinite(unit_w)||screen_w<0||unit_w<0||
+       !std::isfinite(depth_a)||!std::isfinite(depth_b))return Error::invalid_data;
+    stereo_screen_w_=screen_w;stereo_unit_w_=unit_w;stereo_depth_a_=depth_a;stereo_depth_b_=depth_b;return Error::none;
 }
 Error SceneFrame::append_shadow(const ShadowVolume& shadow,const Matrix& view_to_clip) noexcept {
     if(phase_!=Phase::capturing)return Error::invalid_phase;

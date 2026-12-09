@@ -7,6 +7,10 @@
 #include <string>
 using namespace sm64ds::test_mode;
 namespace {
+const Step& script_step(const char* id){
+    for(const auto& step:kScript)if(!std::strcmp(step.id,id))return step;
+    std::abort();
+}
 struct Counts {unsigned start_files=0,characters=0,teleports=0,reports=0,windows=0,title_reports=0,starts=0,finishes=0,reenters=0;bool allow_end=false;
     unsigned zones=0,zone_requests=0,zone_teleports=0,zone_reports=0;};
 // Zone spot n of the simulated level (BUILD131).
@@ -98,10 +102,26 @@ int main(){
         assert(level.character<=3&&std::strlen(level.slug)<24);for(const char* c=level.slug;*c;++c)assert((*c>='a'&&*c<='z')||(*c>='0'&&*c<='9')||*c=='-');}
     char folder[48];level_folder(folder,sizeof folder,5);assert(!std::strcmp(folder,"06-bob-omb"));
     // Pad synthesis: taps, repetition, spin, touch arrows and the pause taps.
-    const Step& jump=kScript[7];assert(!std::strcmp(jump.id,"salto"));
-    assert(pad_for(jump,0).held&kA&&pad_for(jump,5).held&kA&&!(pad_for(jump,6).held&kA));
-    const Step& punches=kScript[9];assert(!std::strcmp(punches.id,"golpes"));
-    assert(pad_for(punches,0).held&kB&&!(pad_for(punches,3).held&kB)&&pad_for(punches,9).held&kB);
+    const auto& jump=script_step("salto");
+    assert(pad_for(jump,0).held==kB&&pad_for(jump,5).held==kB&&pad_for(jump,6).held==0);
+    const auto& triple=script_step("triple-salto");
+    for(const unsigned u:{20u,40u,60u}){
+        assert(pad_for(triple,u-1).held==0&&pad_for(triple,u).held==kB&&pad_for(triple,u+4).held==0);
+    }
+    const auto& punches=script_step("golpes");
+    assert(pad_for(punches,0).held==kA&&pad_for(punches,3).held==0&&pad_for(punches,9).held==kA);
+    const auto& running_attack=script_step("golpe-carrera");
+    assert(pad_for(running_attack,25).held==kA&&pad_for(running_attack,25).sy>0&&pad_for(running_attack,28).held==0);
+    const auto& long_jump=script_step("salto-largo");
+    assert(pad_for(long_jump,24).held==kR&&pad_for(long_jump,26).held==(kR|kB)&&pad_for(long_jump,30).held==0);
+    const auto& flip=script_step("voltereta");
+    assert(pad_for(flip,14).held==kR&&pad_for(flip,15).held==(kR|kB)&&pad_for(flip,19).held==kR);
+    const auto& pound=script_step("golpe-suelo");
+    assert(pad_for(pound,0).held==kB&&pad_for(pound,5).held==0&&pad_for(pound,14).held==kR);
+    const auto& sweep=script_step("barrido");
+    assert(pad_for(sweep,24).held==kR&&pad_for(sweep,27).held==(kR|kA)&&pad_for(sweep,30).held==kR);
+    const auto& kick=script_step("patada-salto");
+    assert(pad_for(kick,0).held==kB&&pad_for(kick,5).held==0&&pad_for(kick,10).held==kA);
     const Step& camera=kScript[1];const auto cam=pad_for(camera,10);
     assert(cam.touch&&cam.tx==kLeftArrowX&&cam.ty==kArrowY&&(cam.held&kTouch));
     const Step& spin=kScript[15];assert(spin.spin);
@@ -128,7 +148,7 @@ int main(){
             else if(entered&&presses>=3&&!paused){o.control=true;o.dialogue=false;}
             const auto cmd=r.update(o);
             if(cmd.action==Action::start_file)assert(u>=40+Runner::kTitleWait&&c.title_reports==1);
-            if(o.dialogue&&(cmd.pad.held&kA))++presses;
+            if(o.dialogue&&cmd.pad.held){assert(cmd.pad.held==kA);++presses;}
             // The pause menu: START opens it, the second START closes it.
             if(r.stage()==Runner::Stage::run&&r.step()==pause_index&&(cmd.pad.held&kStart)&&!paused&&!pause_opened){paused=true;++pause_opened;o.paused=true;o.control=false;}
             else if(paused&&(cmd.pad.held&kStart)&&u>entered+100&&pause_opened&&r.step()==pause_index){

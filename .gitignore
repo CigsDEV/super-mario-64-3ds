@@ -61,3 +61,19 @@ __pycache__/
 /assets/ui/retail-pause/reference/
 /tools/sm64ds_packer/*-preview.png
 /tools/sm64ds_packer/packages/
+
+# Local banner iterations: built banners carry ROM audio, the rest are design drafts
+/assets/banners/super-mario-64-3ds/*.bnr
+/assets/banners/super-mario-64-3ds/*.cgfx
+/assets/banners/super-mario-64-3ds/validation.json
+/assets/banners/super-mario-64-3ds/Banner HOME - 400x240.png
+/assets/banners/super-mario-64-3ds/Comparacion de bordes.png
+/assets/banners/super-mario-64-3ds/Tres cuartos.png
+/assets/banners/super-mario-64-3ds/source/package.py
+/assets/banners/super-mario-64-3ds/estrella-home/
+/assets/banners/super-mario-64-3ds/versiones/
+# Local Old 3DS campaign notes (Spanish working records)
+/protocol.md
+/docs/cuadros-old3ds.csv
+/docs/mediciones-old3ds.csv
+/perf-changes.log

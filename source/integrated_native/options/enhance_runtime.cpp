@@ -10,6 +10,7 @@
 #include "developer_keys.hpp"
 extern "C" bool sm64ds_intro_skip_input(bool,bool);
 extern "C" bool sm64ds_intro_skip_hint();
+extern "C" unsigned sm64ds_intro_skip_hint_alpha();
 #include "cstick_camera.h"
 #include "native_gameplay_camera.hpp"
 extern "C" unsigned sm64ds_render60_scene() __attribute__((weak));
@@ -30,6 +31,7 @@ namespace {
 struct Channel : OverlayPublication {
     int width = 0, height = 0;
     uint32_t* buffer[2] = {nullptr, nullptr};
+    std::atomic<uint8_t> opacity{255};
     bool allocate(int w, int h) {
         if (buffer[0]) return true;
         width = w; height = h;
@@ -93,6 +95,24 @@ void update_fps_strip() {
 }
 }  // namespace
 
+// "Press START to skip" in the game's own fonts (body text, coloured title
+// glyphs for START) with a soft drop shadow, low on the lower screen.
+static void draw_skip_hint(uint32_t* img) {
+    struct Canvas { uint32_t* pixels; void pixel(int x,int y,uint32_t color){if(unsigned(x)<320u&&unsigned(y)<240u)pixels[y*320+x]=color;} } canvas{img};
+    struct Shadow { Canvas& out; void pixel(int x,int y,uint32_t){out.pixel(x,y,0xb0000000);} } shadow{canvas};
+    const char* before="Press ";const char* after=" to skip";
+    const int width=native_lower::text_width(before)+native_lower::text_width("START",true)+native_lower::text_width(after);
+    const int y=212;const int x0=(320-width)/2;
+    const auto draw=[&](auto& out,int dx,int dy){
+        int x=x0+dx;
+        native_lower::text(out,x,y+dy,before,0xffffffff);x+=native_lower::text_width(before);
+        native_lower::text(out,x,y+dy,"START",0xffffffff,true);x+=native_lower::text_width("START",true);
+        native_lower::text(out,x,y+dy,after,0xffffffff);
+    };
+    draw(shadow,1,1);draw(shadow,2,2);
+    draw(canvas,0,0);
+}
+
 uint32_t filter_input(uint32_t held, uint32_t down, bool& touch_allowed) {
     const bool intro_input=sm64ds_intro_skip_input((held&KEY_START)!=0,(down&KEY_START)!=0);
     const bool was_front=sm64ds_front_options_active()!=0;
@@ -152,11 +172,11 @@ uint32_t filter_input(uint32_t held, uint32_t down, bool& touch_allowed) {
                 native_lower::version(canvas);c.publish();g_pause_image_key=title_version_key;g_pause_image_shown=false;
             }
         }else if(sm64ds_intro_skip_hint()){
+            // Painted once; it fades in through the channel opacity, and the
+            // skip's own fade to black darkens it with both screens.
             if(g_pause_image_key!=~uint64_t(0)&&c.allocate(320,240))if(auto* img=c.writable()){
                 std::memset(img,0,320*240*sizeof(uint32_t));
-                struct HintCanvas { uint32_t* pixels; void pixel(int x,int y,uint32_t color){pixels[y*320+x]=color;} } canvas{img};
-                native_lower::frame(canvas,90,205,140,28);
-                native_lower::centered(canvas,211,"Start to omit",0xff8d4300);
+                draw_skip_hint(img);
                 c.publish();g_pause_image_key=~uint64_t(0);g_pause_image_shown=false;
             }
         }else if(camera_hud){
@@ -167,6 +187,7 @@ uint32_t filter_input(uint32_t held, uint32_t down, bool& touch_allowed) {
             }
         }else{c.hide();g_pause_image_key=0;g_pause_image_shown=false;}
     }
+    c.opacity.store(sm64ds_intro_skip_hint()&&g_pause_image_key==~uint64_t(0)?uint8_t(sm64ds_intro_skip_hint_alpha()):uint8_t(255),std::memory_order_relaxed);
     // The original lower layers stay replaced while a pause/options image is
     // on screen, also while its successor waits to be published.
     native_lower::wanted.store(!g_diagnostics_open&&pause_image_key&&g_pause_image_shown&&c.visible.load(std::memory_order_acquire),std::memory_order_release);
@@ -195,6 +216,10 @@ const uint32_t* overlay_image(unsigned kind, uint32_t& generation, int& width, i
     if (!c.acquire(generation)) return nullptr;
     width = c.width; height = c.height;
     return c.buffer[c.slot.load(std::memory_order_relaxed)];
+}
+
+uint8_t overlay_opacity(unsigned kind) {
+    return kind <= 1 ? g_channels[kind].opacity.load(std::memory_order_relaxed) : uint8_t(255);
 }
 
 void acknowledge(unsigned kind, uint32_t generation) {

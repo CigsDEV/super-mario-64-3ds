@@ -20,7 +20,7 @@ the ignored `build/` tree and are read from the owner's own ROM.
 
 ### Prepare the BUILD 142 SD data
 
-Use the source at the [beta-01 tag](https://github.com/EstebanPdN/sm64ds-3ds/tree/beta-01)
+Use the source at the [beta-01 tag](https://github.com/EstebanPdN/super-mario-64-3ds/tree/beta-01)
 and your own European **ASMP revision 0** Nintendo DS dump. It should be
 16,777,216 bytes, with SHA-1 `1367529f2cb23e76ef295cb1727333ae8f0a6cd7`.
 

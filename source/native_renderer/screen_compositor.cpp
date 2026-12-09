@@ -1,5 +1,11 @@
 extern "C" int sm64ds_gpu_unusable(void) __attribute__((weak));
 #include "screen_compositor.hpp"
+#include <atomic>
+
+// BUILD182: code that paints the lower LCD's framebuffer itself (the dump
+// progress screen) reports it, so a kept lower canvas is drawn again.
+namespace {std::atomic<std::uint32_t> sm64ds_bottom_lcd_overwrites{0};}
+extern "C" void sm64ds_bottom_lcd_overwritten(void){sm64ds_bottom_lcd_overwrites.fetch_add(1,std::memory_order_acq_rel);}
 
 namespace sm64ds::render {
 namespace {
@@ -40,10 +46,22 @@ Error ScreenCompositor::draw(const ScreenCanvas& top,const ScreenCanvas& bottom)
     if(!overlapped&&!right_pass_){C3D_RenderTargetSetOutput(nullptr,GFX_TOP,GFX_RIGHT,0);C3D_RenderTargetSetOutput(nullptr,GFX_TOP,GFX_LEFT,0);C3D_RenderTargetSetOutput(nullptr,GFX_BOTTOM,GFX_LEFT,0);}
     if(!right_pass_)for(auto* target:target_)target->used=false;
     const ScreenCanvas* canvases[]={&top,&bottom};
+    // BUILD182: an unchanged lower canvas stays on its target and LCD.
+    const auto key=bottom_key_;bottom_key_=0;
+    const auto overwrites=sm64ds_bottom_lcd_overwrites.load(std::memory_order_acquire);
+    // Images follow each other within 34 ms; a longer pause (a dump paints
+    // its progress on the lower LCD while the renderer is drained; frozen
+    // units cannot report it) redraws the lower canvas.
+    const auto now=svcGetSystemTick();
+    const bool recent=!right_pass_&&last_draw_tick_&&now-last_draw_tick_<SYSCLOCK_ARM11/10;
+    if(!right_pass_)last_draw_tick_=now;
+    const bool keep=recent&&!right_pass_&&(only_<0||only_==1)&&key&&key==kept_bottom_key_&&overwrites==kept_overwrites_;
+    const bool draws_bottom=!right_pass_&&!keep&&(only_<0||only_==1);
+    if(draws_bottom)kept_bottom_key_=0; // until this draw completes
     // Validate both screens before clearing/drawing either. Publication stays
     // detached on any subsequent resource/command-capacity failure as well.
     for(unsigned screen=0;screen<2;++screen){const auto* canvas=canvases[screen];
-        if((right_pass_&&screen)||(only_>=0&&int(screen)!=only_))continue;
+        if((right_pass_&&screen)||(only_>=0&&int(screen)!=only_)||(keep&&screen))continue;
         auto error=validate(*canvas);if(error!=Error::none){++metrics_.refused;return error;}
         for(std::size_t i=0;i<canvas->layers;++i)if(!valid(canvas->layer[i].clip,screen_width(screen?Screen::bottom:Screen::top))){
             ++metrics_.refused;return Error::invalid_data;
@@ -54,7 +72,7 @@ Error ScreenCompositor::draw(const ScreenCanvas& top,const ScreenCanvas& bottom)
         }
     }
     for(unsigned screen=0;screen<2;++screen){const auto& canvas=*canvases[screen];
-        if((right_pass_&&screen)||(only_>=0&&int(screen)!=only_))continue;
+        if((right_pass_&&screen)||(only_>=0&&int(screen)!=only_)||(keep&&screen))continue;
         const bool solid=canvas.brightness==-16||canvas.brightness==16;
         const auto colour=solid?(canvas.brightness<0?0x000000ffu:0xffffffffu):canvas.clear;
         auto error=owner_->pass(right_pass_?right_:target_[screen],true,colour);
@@ -87,8 +105,10 @@ Error ScreenCompositor::draw(const ScreenCanvas& top,const ScreenCanvas& bottom)
     if(right_pass_)C3D_RenderTargetSetOutput(right_,GFX_TOP,GFX_RIGHT,transfer);
     else if(!overlapped){
         C3D_RenderTargetSetOutput(target_[0],GFX_TOP,GFX_LEFT,transfer);
-        C3D_RenderTargetSetOutput(target_[1],GFX_BOTTOM,GFX_LEFT,transfer);
+        if(!keep)C3D_RenderTargetSetOutput(target_[1],GFX_BOTTOM,GFX_LEFT,transfer);
     }else for(auto* target:target_)target->used=false; // no SDK transfer of this image
+    if(draws_bottom){kept_bottom_key_=key;kept_overwrites_=overwrites;}
+    if(keep)++kept_bottom_draws_;
     completed_=true;++metrics_.frames;return Error::none;
 }
 Error ScreenCompositor::capture(Screen screen,void* destination,std::size_t bytes) noexcept {

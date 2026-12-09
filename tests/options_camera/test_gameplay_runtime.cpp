@@ -1,6 +1,7 @@
 // Includes the production runtime so publication and input ordering are tested
 // together. The runner supplies only OS/UI-service stubs, never camera logic.
 #include "enhance_runtime.cpp"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 
@@ -17,6 +18,7 @@ alignas(8) unsigned char camera[0x200]{};
 void* data_0209f318=camera;
 bool sm64ds_intro_skip_input(bool,bool){return false;}
 bool sm64ds_intro_skip_hint(){return hint;}
+unsigned sm64ds_intro_skip_hint_alpha(){return 255;}
 unsigned sm64ds_render60_scene(){return scene;}
 int sm64ds_front_options_active(){return front;}
 void sm64ds_front_options_update(uint32_t,bool,bool,int,int){}

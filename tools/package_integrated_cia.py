@@ -135,8 +135,9 @@ def find_tool(explicit, variable, name):
 
 
 APPROVED_ICON = ROOT / 'assets/icons/mario-yellow-approved.png'
-APPROVED_BANNER = ROOT / 'assets/banners/approved-logo-v2/ready-to-use/sm64ds-logo.cgfx'
-APPROVED_BANNER_PREVIEW = ROOT / 'assets/banners/approved-logo-v2/previews/HOME-400x240.png'
+# Logo only, static: no star and no skeletal animation (owner request 2026-12-08).
+APPROVED_BANNER = ROOT / 'assets/banners/super-mario-64-3ds/Super Mario 64 3DS.cgfx'
+APPROVED_BANNER_PREVIEW = ROOT / 'assets/banners/super-mario-64-3ds/Banner HOME - 400x240.png'
 
 
 def artwork():

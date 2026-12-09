@@ -7,7 +7,140 @@ import unittest
 import shutil
 import subprocess
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tools'))
-from prepare_integrated_native_renderer import ROOT,ANCHOR,prepare,runtime_patches,diagnostic_capture_patch,fixed_cadence_patch
+from prepare_integrated_native_renderer import (ROOT, ANCHOR, prepare, diagnostic_capture_patch,
+                                                fixed_cadence_patch, cadence_stall_patch)
+
+
+class NativePacingTests(unittest.TestCase):
+    def test_generated_cadence_does_not_wait_past_its_deadline(self):
+        vendor=ROOT/'third_party/sm64ds-3ds/port/platform/3ds'
+        clock,cadence=fixed_cadence_patch((vendor/'observed_cycle_clock.h').read_text(),(vendor/'observed_cadence.cpp').read_text())
+        with tempfile.TemporaryDirectory(prefix='native-cadence-') as temporary:
+            folder=Path(temporary)
+            (folder/'observed_cycle_clock.h').write_text(clock)
+            shutil.copyfile(vendor/'observed_cadence.h',folder/'observed_cadence.h')
+            (folder/'observed_cadence.cpp').write_text(cadence_stall_patch(cadence))
+            (folder/'3ds.h').write_text('''#pragma once
+#include <cstdint>
+constexpr std::uint64_t SYSCLOCK_ARM11=1000000000;
+std::uint64_t svcGetSystemTick();
+void svcSleepThread(std::int64_t ns);
+''')
+            (folder/'test.cpp').write_text('''#include "observed_cadence.h"
+#include <3ds.h>
+#include <cassert>
+#include <cstdlib>
+extern "C" void sm64ds_observed_cycle_begin();
+
+std::uint64_t now=0, preempt=0;
+unsigned sleeps=0;
+std::uint64_t svcGetSystemTick(){
+    const auto sampled=now;
+    now+=preempt;
+    preempt=0;
+    return sampled;
+}
+void svcSleepThread(std::int64_t ns){++sleeps;now+=ns;}
+
+int main(){
+    setenv("SM64DS_FRESH_NATIVE","1",1);
+    setenv("PLAYER_OBSERVED_CADENCE","1",1);
+    setenv("PLAYER_CADENCE_SPIN_US","0",1);
+    unsetenv("PLAYER_CADENCE_KEEP_STALLS");
+    setenv("SM64DS_FRAME_SKIP","0",1);
+    observed_cadence::configure();
+    sm64ds_observed_cycle_begin();
+    const auto deadline=[](std::uint64_t event){return event*SYSCLOCK_ARM11*560190/33513982;};
+
+    // A worker interrupt between calculating the wait and sleeping consumes
+    // part of the time left before the first deadline.
+    now=4000000;preempt=8000000;
+    observed_cadence::after_frame(1);
+    assert(now==deadline(1) && sleeps==1);
+
+    // Preemption can also take the game thread past the deadline entirely.
+    now=deadline(2)-1000000;preempt=4000000;
+    observed_cadence::after_frame(2);
+    assert(now==deadline(2)+3000000 && sleeps==1);
+    observed_cadence::after_frame(3);
+    assert(now==deadline(3) && sleeps==2);
+
+    // Disabling render skips must not replay a full level-load stall.
+    now=deadline(4)+3000000000;
+    const auto stalled=now;
+    for(unsigned frame=4;frame<=7;++frame)observed_cadence::after_frame(frame);
+    assert(now>stalled && sleeps==3);
+}
+''')
+            subprocess.run(['c++','-std=c++17','-I',folder,folder/'test.cpp',
+                            folder/'observed_cadence.cpp','-o',folder/'test'],check=True)
+            subprocess.run([folder/'test'],check=True)
+
+    def test_gx_wait_is_bounded_without_gsp_events(self):
+        source=(ROOT/'source/integrated_native/renderer/hang_watchdog.cpp').read_text()
+        start=source.index('extern "C" bool __real_gxCmdQueueWait(')
+        end=source.index('extern "C" int sm64ds_gpu_hung(',start)
+        with tempfile.TemporaryDirectory(prefix='native-gx-wait-') as temporary:
+            folder=Path(temporary)
+            (folder/'test.cpp').write_text('''#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+using s64=std::int64_t;
+constexpr std::uint64_t SYSCLOCK_ARM11=1000000000;
+struct gxCmdQueue_s { unsigned curEntry=0,lastEntry=0; };
+struct { std::atomic<bool> gpu_hung{false}; } g;
+std::uint64_t tick=1, complete=0, progress=0, scheduling_gap=0;
+unsigned stalls=0;
+std::uint64_t now(){return tick;}
+std::uint64_t ms_since(std::uint64_t first,std::uint64_t last){return (last-first)/1000000;}
+void sm64ds_watchdog_gpu_stall(std::uint32_t){++stalls;}
+gxCmdQueue_s* active=nullptr;
+void svcSleepThread(s64 ns){
+    assert(ns>0);
+    tick+=ns+scheduling_gap;scheduling_gap=0;
+    if(progress && tick>=progress){++active->lastEntry;progress=0;}
+}
+extern "C" bool __real_gxCmdQueueWait(gxCmdQueue_s*,s64 timeout){
+    // The SDK has no way out of a blocking wait until a GSP event arrives.
+    assert(timeout==0);
+    return complete && tick>=complete;
+}
+'''+source[start:end]+'''
+int main(){
+    gxCmdQueue_s queue;active=&queue;
+    complete=tick+5000000;
+    assert(!__wrap_gxCmdQueueWait(&queue,0) && tick==1);
+    assert(__wrap_gxCmdQueueWait(&queue,-1) && !stalls);
+
+    // The first completion arrives within the budget. Renew the budget for
+    // the tail, even when the whole queue takes longer than one budget.
+    const auto start=tick;
+    progress=start+1500000000;complete=start+2500000000;
+    assert(__wrap_gxCmdQueueWait(&queue,-1) && !stalls);
+
+    // A suspended or descheduled process can miss polls for a long time.
+    complete=tick+3001000000;scheduling_gap=3000000000;
+    assert(__wrap_gxCmdQueueWait(&queue,-1) && !stalls);
+
+    // No interrupts or progress at all. The watchdog still marks the GPU
+    // unusable, and later calls cannot enter the blocking SDK path.
+    complete=0;
+    const auto stuck=tick;
+    assert(!__wrap_gxCmdQueueWait(&queue,-1));
+    assert(g.gpu_hung && stalls==1 && tick-stuck>=2000000000 && tick-stuck<2050000000);
+    assert(!__wrap_gxCmdQueueWait(&queue,-1) && stalls==1);
+
+    // Polling callers can time out without declaring a GPU failure.
+    g.gpu_hung=false;
+    const auto short_wait=tick;
+    assert(!__wrap_gxCmdQueueWait(&queue,SYSCLOCK_ARM11/100));
+    assert(!g.gpu_hung && stalls==1 && tick-short_wait>=10000000 && tick-short_wait<11000000);
+}
+''')
+            subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror',folder/'test.cpp',
+                            '-o',folder/'test'],check=True)
+            subprocess.run([folder/'test'],check=True)
 
 
 class GamePreparerTests(unittest.TestCase):

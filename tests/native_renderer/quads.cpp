@@ -1,5 +1,6 @@
 #include "scene_frame.hpp"
 #include "game_sprite_geometry.hpp"
+#include "painting_reflection.hpp"
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -7,6 +8,24 @@
 #include <limits>
 using namespace sm64ds::render;
 int main(){
+    game::PaintingReflection reflection;
+    auto camera=game::unit_affine();
+    // A flat surface viewed head-on samples the centre at every vertex.
+    // At a quarter turn its reflection shifts to the edge. Picture and
+    // camera translation leave the direction of the reflected ray intact.
+    constexpr unsigned texture128=(4u<<20)|(4u<<23);
+    reflection.prepare(camera,texture128);
+    float u=0,v=0;
+    reflection.coordinates(511u<<20,u,v);assert(u==0.5f&&v==0.5f);
+    reflection.coordinates(512u|(512u<<10),u,v);assert(u==0&&v==1);
+    camera.value[0]=0;camera.value[2]=-4096;camera.value[6]=4096;camera.value[8]=0;
+    camera.value[9]=100000;camera.value[10]=-800000;
+    reflection.prepare(camera,texture128);
+    reflection.coordinates(511u<<20,u,v);assert(u==2046.f/2048&&v==0.5f);
+    // Signed fractional products round down before the centre is added.
+    camera.value[6]=-1;
+    reflection.prepare(camera,texture128+(1u<<23));
+    reflection.coordinates(1u<<20,u,v);assert(u==1023.f/2048&&v==0.25f);
     std::array<Vertex,128> geometry{};game::SpriteGeometry source;game::SpriteGeometryResult result;
     source.sample_width=source.sample_height=24;
     assert(game::sprite_geometry(source,geometry.data(),geometry.size(),result)==Error::none);

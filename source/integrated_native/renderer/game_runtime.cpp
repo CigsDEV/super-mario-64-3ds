@@ -2,7 +2,9 @@
 // maintained game and portable host library do not initialize another renderer.
 #ifdef SM64DS_FRESH_NATIVE_GAME
 #include "game_runtime.h"
+#include <cmath>
 #include "scene_producer.hpp"
+#include "painting_reflection.hpp"
 #include "game_lighting.hpp"
 #include "scene_renderer.hpp"
 #include "game_material.hpp"
@@ -33,8 +35,13 @@
 #include "ntr/mmio.h"
 #include "ntr/ppu.h"
 #include "bridge_composition.hpp"
+#include "native_map_store.hpp"
+#include "ds2d_tone.hpp"
+#include "ds2d_textures.hpp"
+#include "ds2d_hud.hpp"
 #include "test_mode.h"
 #include "observed_cadence.h"
+#include "entry_cover.hpp"
 #if __has_include("../enhance_runtime.h")
 #include "../enhance_runtime.h"
 #include "../native_lower_state.hpp"
@@ -50,9 +57,21 @@
 #include <sys/stat.h>
 
 using namespace sm64ds::render;
+#ifdef SM64DS_FORGE_TEST
+void sm64ds_forge_frame(const FrameTiming& row);
+#endif
 namespace hooks=sm64ds::render::game_hooks;
+// BUILD163: from native_map_tone_patch. Weak, so this runtime also links with
+// a PPU generated without it (the tone is then never applied).
+namespace ntr {
+bool ppu_native_affine_tone(int& brightness,bool& approximate) __attribute__((weak));
+uint32_t ppu_native_affine_refusal() __attribute__((weak));
+// BUILD164: from native_map_objects_patch (the minimap's sprites as quads).
+extern bool (*ppu_native_objects_hook)(const sm64ds::render::ds2d::ObjFrame&) __attribute__((weak));
+}
 extern "C" std::int16_t data_02082214[];
 extern "C" bool sm64ds_opening_map();
+extern "C" int sm64ds_intro_skip_darkness() __attribute__((weak));
 extern "C" void sm64ds_native_cadence_pause_ended(std::uint64_t);
 extern "C" unsigned sm64ds_render60_scene() __attribute__((weak));
 // BUILD115 exit safety (defined at the end of this file).
@@ -65,13 +84,18 @@ extern "C" void sm64ds_save_writer_probe() __attribute__((weak)); // save_writer
 namespace {
 // One complete capture. Two of them alternate: the game captures one while
 // the render worker draws the other (sealed frames are immutable).
+// BUILD165: one capture's top HUD (ds2d_hud.hpp): its quads, the renderer's
+// descriptor of them and the planes' widescreen flags. valid: this capture
+// draws it (the worker then leaves engine A's CPU planes alone).
+struct HudStore {
+    std::array<AffineObject,128> objects{};
+    SceneRenderer::BridgeHud desc{};
+    bool valid=false,extend_back=false,extend_front=false;
+};
 struct Store {
     ntr::Framebuffer sky{};
-    ntr::Framebuffer map_foreground{};
-    // BUILD141: OBJs behind the map's GPU text layers (linear memory, made
-    // on the first native map; null: no layers for this store).
-    ntr::Framebuffer* map_behind=nullptr;
-    AffineImage map{};
+    NativeMapStore map_store{};
+    HudStore hud{};
     std::array<Occurrence,768> occurrences{};
     std::array<PreparedPart,4096> parts{};
     std::array<Vertex,4096*4> quad_vertices{};
@@ -93,6 +117,8 @@ struct Runtime {
     SceneRenderer renderer;
     WriterProvenance* provenance=nullptr;
     Matrix camera{};
+    float stereo_screen_w=0,stereo_unit_w=0; // BUILD168 (sm64ds_fresh_native_focus)
+    float stereo_depth_a=0,stereo_depth_b=0; // BUILD169: clip z = a*w + b of the same camera
     game::Affine view=game::unit_affine();
     bool view_valid=false;
     SceneClear clear{};
@@ -136,7 +162,7 @@ struct Runtime {
         std::uint64_t sdk_draw_ticks=0,sdk_draw_samples=0;
         std::uint64_t vblanks[4]{};} stats; // frame length histogram: 1,2,3,>=4 VBlanks
 };
-struct BridgeBuffers {ntr::Framebuffer zero,back,front,other;bool front_any;};
+struct BridgeBuffers {ntr::Framebuffer back,front,other;};
 BridgeBuffers* bridge=nullptr;
 Runtime* runtime=nullptr;
 void lifecycle_hook(APT_HookType,void*);
@@ -604,7 +630,12 @@ extern "C" int sm64ds_fresh_native_startup(){
         unsigned(sizeof(Runtime)),unsigned(catalog.size()),unsigned(images.size()),unsigned(prepared_canvas_catalog().size()));return 1;
 }
 extern "C" int sm64ds_fresh_native_enabled(){return requested&&runtime;}
-extern "C" void sm64ds_fresh_native_actor(std::uint64_t identity){if(runtime)runtime->producer.owner(identity);}
+extern "C" bool sm64ds_opening_hidden_actor(uintptr_t actor);
+extern "C" void sm64ds_fresh_native_actor(std::uint64_t identity){
+    if(!runtime)return;
+    runtime->producer.owner(identity);
+    runtime->producer.hide(identity&&sm64ds_opening_hidden_actor(uintptr_t(std::uint32_t(identity))));
+}
 extern "C" int sm64ds_fresh_native_on_worker(){return native_worker_thread;}
 namespace {
 // BUILD140: title star. dScDSMT state 11 fades the lower screen in from black
@@ -710,9 +741,22 @@ bool interpolation_fits(std::uint64_t update_ticks){
     if(fits)++b.allowed;else{++b.over;b.over_cpu+=!cpu;b.over_tail+=!tail;}
     return fits;
 }
+bool new_chain();
+// BUILD178: chained pairs (New 3DS, see new_chain) miss only on a spike, such
+// as one slow game update (B177, castle door: one 12 ms update, then 9
+// updates at one image). Their first hold is 2 updates; repeated misses still
+// double it up to 30. Elsewhere the first hold stays 8.
+unsigned miss_base(){return new_chain()?2u:8u;}
 void interpolation_missed(){
     // A miss waits at most 1 s before pairs are tried again.
-    auto& b=interpolation_budget;++b.misses;b.hold=b.backoff;b.backoff=std::min(b.backoff*2u,30u);b.streak=0;
+    auto& b=interpolation_budget;
+    // BUILD180: chained pairs hold 2 updates after every miss and never
+    // escalate. B179 on the New 3DS with the 3D on: isolated misses about
+    // every 40 updates doubled the hold up to 30, and windows spent 230 of
+    // 300 updates at one image (the dips to 30 the owner saw).
+    if(new_chain()){++b.misses;b.hold=2;b.backoff=2;b.streak=0;return;}
+    if(!b.misses)b.backoff=miss_base();
+    ++b.misses;b.hold=b.backoff;b.backoff=std::min(b.backoff*2u,30u);b.streak=0;
 }
 bool skips_enabled(){static const bool enabled=[](){const char* e=std::getenv("SM64DS_FRESH_NATIVE_SKIP");return !e||*e!='0';}();return enabled;}
 // No skip while an exact image is owed: the title canvas, a diagnostic or
@@ -770,7 +814,8 @@ extern "C" void sm64ds_fresh_native_skip(){
 }
 extern "C" int sm64ds_fresh_native_graphics(){
     if(!runtime)return 0;
-    const char* root=std::getenv("SM64DS_FRESH_NATIVE_ASSETS");if(!root)root="sdmc:/3ds/sm64ds/native";
+    // Banks live in data.sm64ds, mounted as s64: by rom_setup_3ds.
+    const char* root=std::getenv("SM64DS_FRESH_NATIVE_ASSETS");if(!root)root="s64:/native";
     const auto error=runtime->renderer.init(prepared_model_catalog(),root,sm64ds_fresh_native_shader_shbin,
         sm64ds_fresh_native_shader_shbin_size,console_profile::current().native_gpu,runtime->timings,true,prepared_image_catalog(),prepared_canvas_catalog(),console_profile::current().antialias);
     std::printf("Native presentation profile: targetFPS=%u antialias=%ux interface=unchanged logicClock=fixed\n",
@@ -818,6 +863,7 @@ namespace {
 // by the hang watchdog. Returns true when this call turned buffering on.
 char log_buffer[32*1024];
 bool log_buffered=false;
+void log_flush_tick(); // BUILD163, below
 bool buffer_log(){
     if(log_buffered)return false;
     log_buffered=std::setvbuf(stdout,log_buffer,_IOFBF,sizeof log_buffer)==0;
@@ -829,8 +875,24 @@ bool buffer_log(){
     // the game kept the Old 3DS core busy, the buffer filled and the printing
     // thread wrote it synchronously. The flush is mostly an SD wait (no CPU);
     // a printf during it waits for the stdout lock, as before.
-    if(log_buffered)threadCreate([](void*){for(;;){svcSleepThread(20000000000LL);std::fflush(stdout);}},nullptr,4096,0x31,-2,true);
+    if(log_buffered)threadCreate([](void*){for(;;){svcSleepThread(20000000000LL);log_flush_tick();}},nullptr,4096,0x31,-2,true);
     return log_buffered;
+}
+}
+// BUILD163: no SD write during level play (data.sm64ds preload phase 3):
+// the 20 s flush waits for the next scene change (which flushes) unless
+// 16 KB are pending, so the 32 KB buffer never fills on a printing thread.
+struct Sm64dsPackageIo {std::uint32_t sd_reads,sd_bytes,ram_reads,ram_bytes,play_sd_reads,play_sd_bytes,misses,phase;};
+extern "C" void sm64ds_package_io(Sm64dsPackageIo* out) __attribute__((weak)); // packed_assets_3ds.hpp
+namespace {
+void log_flush_tick(){
+    if(sm64ds_package_io){
+        Sm64dsPackageIo io{};sm64ds_package_io(&io);
+        const auto* start=log_buffer;const auto* end=reinterpret_cast<const char*>(stdout->_p);
+        const bool known=end>=start&&end<=start+sizeof log_buffer;
+        if(io.phase==3&&known&&end-start<16*1024)return;
+    }
+    std::fflush(stdout);
 }
 }
 // BUILD137 hang watchdog: the buffered log bytes not yet on the SD (read
@@ -842,6 +904,8 @@ extern "C" unsigned sm64ds_log_pending(const char** data){
     *data=log_buffer;return unsigned(end-start);
 }
 namespace {void release_host_caches(const char* why);bool map_hold_blocked=false;std::uint64_t last_update_ticks=0;} // BUILD140, defined after the render worker
+namespace {void level_preload_scene_changed();void level_preload_update();} // data.sm64ds level preload, after the render worker
+namespace {entry_cover::Cover level_cover;std::uint64_t level_cover_tick=0;int master_brightness(std::uint32_t address);} // BUILD167, entry_cover.hpp
 extern "C" void sm64ds_fresh_native_scene_changed(){
     if(!runtime)return;
     if(runtime->native_menu){
@@ -858,6 +922,7 @@ extern "C" void sm64ds_fresh_native_scene_changed(){
     // buffer_log; the buffer is normally on since the first game update).
     if(!buffer_log())std::fflush(stdout);
     release_host_caches("scene change");
+    level_preload_scene_changed();
 }
 namespace {
 void starvation_guard(Runtime& r); // render worker section below
@@ -870,9 +935,36 @@ void release_host_caches(const char* why); // after the render worker
 // Called by the scene renderer (worker) when a model bank load ran out of memory.
 extern "C" void sm64ds_render_memory_pressure(){host_memory_pressure.store(true,std::memory_order_release);}
 extern "C" void sm64ds_playable_script_tick();
+namespace {
+bool wait_worker_for(s64 ns); // render worker section below
+// BUILD160: Lock 30 on a shared core. When the render worker is still
+// drawing the previous image as an update starts, that update used to go dry
+// (busy) and the display lost a frame. The game thread now first blocks for
+// the render (the core goes to the worker) for at most what the period has
+// left after the measured update and image costs, minus 2 ms of margin.
+// SM64DS_FRESH_NATIVE_BUSY_WAIT=0 (env.txt, .3dsx) restores the old drop.
+struct BusyWait{std::uint64_t waits=0,hits=0,ticks=0;} busy_wait;
+void bounded_busy_wait(const Runtime& r){
+    static const bool enabled=[](){const char* e=std::getenv("SM64DS_FRESH_NATIVE_BUSY_WAIT");return !e||*e!='0';}();
+    if(!enabled||!r.playable||!skips_enabled())return;
+    const auto mode=present_mode();
+    if(mode.divisor!=2||mode.interpolate)return;
+    if(!render_worker_blocks_update()||render_worker_in_tail()||observed_cadence::behind())return;
+    const auto& b=interpolation_budget;
+    if(!b.image_cpu_ticks||!last_update_ticks)return;
+    constexpr std::uint64_t period=std::uint64_t(SYSCLOCK_ARM11)*560190ull*2ull/33513982ull;
+    const std::uint64_t need=last_update_ticks+b.image_cpu_ticks+SYSCLOCK_ARM11/500;
+    if(need>=period)return;
+    const std::uint64_t budget=period-need;
+    const auto start=svcGetSystemTick();++busy_wait.waits;
+    if(wait_worker_for(s64(budget*1000000000ull/SYSCLOCK_ARM11)))++busy_wait.hits;
+    busy_wait.ticks+=svcGetSystemTick()-start;
+}
+}
 extern "C" void sm64ds_fresh_native_begin(){
     if(!runtime)return;
     if(host_memory_pressure.exchange(false,std::memory_order_acq_rel))release_host_caches("model bank out of memory");
+    level_preload_update();
     // Development (.3dsx env.txt SM64DS_DEV_PPU_WAY=1): reserve engine B's
     // second cache way early, as BUILD 139 did on the console, to check that
     // a scene change releases it.
@@ -907,6 +999,7 @@ extern "C" void sm64ds_fresh_native_begin(){
     if(__atomic_load_n(&sm64ds_fatal_thread_pending,__ATOMIC_ACQUIRE)){
         std::printf("FATAL: another thread failed; the game thread exits\n");std::fflush(stdout);std::abort();
     }
+    bounded_busy_wait(*runtime);
     runtime->stats.begin_tick=svcGetSystemTick();
     if(runtime->open){hooks::end_frame();hooks::menu_oam_end();runtime->fr->seal(false,0);runtime->open=false;}
     runtime->writers=0;
@@ -938,33 +1031,48 @@ extern "C" int __wrap__ZN11daPicGate_c6RenderEv(void* actor){
     const bool grid=mode==1||(mode==0&&(self[0x1b6]||self[0x1b7]));
     const unsigned cols=grid?self[0x1ba]:2,rows=grid?self[0x1bb]:2;
     const auto* cells=grid?reinterpret_cast<const unsigned char*>(read_word(self+0x1a0)):self+0x140;
-    if(!cells||cols<2||cols!=rows||cols>30)return 1;
+    if(!cells||cols<2||cols!=rows||cols>game::max_painting_rows)return 1;
     const unsigned count=(cols-1)*(rows-1)*4;
     const auto work=runtime->fr->quad_workspace();
     if(count>work.capacity)return 1;
     game::Affine object;std::memcpy(object.value,self+0xd4,sizeof(object.value));
     QuadState state;state.image=0;state.material.cull=Cull::none;
     if(mode==1&&picture==7){state.material.blend=Blend::alpha;state.material.tint=0xffffffA5;}
-    if(game::project_pose(game::compose(object,runtime->view),runtime->camera,state.object_to_clip)!=Error::none)return 1;
+    const auto pose=game::compose(object,runtime->view);
+    if(game::project_pose(pose,runtime->camera,state.object_to_clip)!=Error::none)return 1;
+    game::PaintingReflection reflection;
+    if(mode==1){
+        const auto* texture=reinterpret_cast<const unsigned char*>(read_word(self+0x1a8));
+        if(!texture)return 1;
+        reflection.prepare(pose,read_word(texture+16));
+    }
     const auto point=[&](unsigned x,unsigned y){
         const unsigned index=grid?y*cols+x:(y?(x?2:3):x);
         const auto* cell=cells+index*24;
         const unsigned shift=mode==1?7:8;
         const float scale=mode==1?1.f/256:1.f/128;
         const auto axis=[&](unsigned offset){return float(std::int16_t(read_word(cell+offset)>>shift))*scale;};
-        const auto uv=read_word(cell+20);
-        const float u=mode==1?float(x)/(cols-1):float(std::int16_t(uv))/2048.f;
-        const float v=mode==1?1.f-float(y)/(rows-1):float(std::int16_t(uv>>16))/2048.f;
+        float u,v;
+        if(mode==1)reflection.coordinates(read_word(cell+16),u,v);
+        else{
+            const auto uv=read_word(cell+20);
+            u=float(std::int16_t(uv))/2048.f;v=float(std::int16_t(uv>>16))/2048.f;
+        }
         return Vertex{axis(0),axis(4),axis(8),u,v,255,255,255,255};
     };
-    unsigned i=0;
-    for(unsigned y=0;y+1<rows;++y)for(unsigned x=0;x+1<cols;++x){
-        work.data[i++]=point(x,y);work.data[i++]=point(x+1,y);
-        work.data[i++]=point(x+1,y+1);work.data[i++]=point(x,y+1);
+    if(grid)game::painting_strip_quads(cols, point, work.data);
+    else{
+        work.data[0]=point(0,0);work.data[1]=point(1,0);
+        work.data[2]=point(1,1);work.data[3]=point(0,1);
     }
     runtime->fr->append_quads(*data_ov080_0212775c[picture],state,work.data,count);
     return 1;
 }
+// BUILD159: display_culling.cpp asks this before rebuilding the game's actor
+// frustum. The 3D scene of the top screen is always 1.25x wider than the DS
+// (the .8f below); the lower screen only gains a little slack.
+extern "C" int sm64ds_fresh_native_wide_scene(void){return 1;}
+extern "C" int sm64ds_fresh_native_stereo_active(void){return stereo_slider()>0.f;}
 extern "C" void sm64ds_fresh_native_projection(const std::int32_t* original){
     if(!runtime)return;
     Screen screen=Screen::top;std::uint16_t order=0;
@@ -972,6 +1080,36 @@ extern "C" void sm64ds_fresh_native_projection(const std::int32_t* original){
     else hooks::menu_oam_presentation(screen,order);
     const auto error=native_projection(original,screen==Screen::bottom?1.f:.8f,runtime->camera);runtime->camera_valid=error==Error::none;
     if(runtime->open){if(error==Error::none)runtime->producer.projection(runtime->camera);else runtime->fr->invalidate(error);}
+}
+// BUILD168 stereo depth, from the installed camera (Camera::Render calls the
+// projection first, then LookAt). The zero-parallax plane is placed at the
+// nearer of half the camera-to-target distance and the depth at which the
+// lower screen edge meets the ground plane through the target, so the floor
+// at the bottom of the image never comes out of the LCD. Parallax then grows
+// with true distance (exact off-axis stereo, see Citro3DBackend::stereo).
+extern "C" void sm64ds_fresh_native_focus(const std::int32_t* camera,const std::int32_t* target){
+    if(!runtime||!camera||!target)return;
+    if(!runtime->camera_valid){runtime->stereo_screen_w=runtime->stereo_unit_w=runtime->stereo_depth_a=runtime->stereo_depth_b=0;return;}
+    const float dx=float(target[0]-camera[0])/4096.f,dy=float(target[1]-camera[1])/4096.f,dz=float(target[2]-camera[2])/4096.f;
+    const float distance=std::sqrt(dx*dx+dy*dy+dz*dz);
+    const auto& p=runtime->camera;
+    // Clip w per view unit, and the vertical half angle (row 0 is the DS y row).
+    const float unit=std::fabs(p.row[3][2]),cot=unit>0?std::fabs(p.row[0][1])/unit:0.f;
+    if(!(distance>0)||!std::isfinite(distance)||!(unit>0)||!(cot>0)){runtime->stereo_screen_w=runtime->stereo_unit_w=runtime->stereo_depth_a=runtime->stereo_depth_b=0;return;}
+    const float down=-dy/distance;                       // sine of the pitch, looking down > 0
+    const float tan_half=1.f/cot,cos_half=1.f/std::sqrt(1.f+tan_half*tan_half),sin_half=tan_half*cos_half;
+    const float cos_pitch=std::sqrt(std::fmax(0.f,1.f-down*down));
+    const float sin_sum=down*cos_half+cos_pitch*sin_half; // sin(pitch + half angle)
+    float screen=.5f*distance;
+    if(sin_sum>0){const float floor=.9f*distance*down*cos_half/sin_sum;if(floor<screen)screen=floor;}
+    screen=std::fmax(screen,.2f*distance);
+    runtime->stereo_screen_w=screen*unit;runtime->stereo_unit_w=unit;
+    // BUILD169: the renderer reads the previous image's depth buffer to keep
+    // its nearest surface behind the LCD; window depth p = -(clip z)/w and
+    // clip z = a*w + b give w = -b/(p+a) (as ds_fog.hpp fog_depth).
+    const float a=p.row[2][2]/p.row[3][2],b=p.row[2][3]-a*p.row[3][3];
+    const bool mapped=std::isfinite(a)&&std::isfinite(b)&&b!=0;
+    runtime->stereo_depth_a=mapped?a:0;runtime->stereo_depth_b=mapped?b:0;
 }
 extern "C" void sm64ds_fresh_native_view(const std::int32_t* view){if(runtime){
     hooks::lighting_view(view);runtime->view_valid=view!=nullptr;
@@ -1068,6 +1206,158 @@ bool uniform_edges(const ntr::Framebuffer& f){
     return true;
 }
 
+// ---- BUILD163/164: native bottom-screen 2D (tone, sprites, fallbacks, receipts)
+// Kept apart from the presentation flow. During play engine B owns the lower
+// LCD: its map is native (PICA200: map raster, text layers, planes, sprite
+// quads) or a fallback to the CPU bridge, counted with the PPU's refusal bits
+// (ds2d::MapRefusal) so a tour receipt proves fallbacks = 0. A BLDCNT
+// brightness effect the PPU admitted (pause, star and clear dims, wipes) is
+// drawn per plane by the map passes (BUILD164; BUILD163 used one screen tone
+// over the whole lower screen, native pause buttons included).
+struct Native2dFrame {
+    std::uint32_t draws=0;    // GPU draws the native 2D path asks for this image (an unchanged map skips its passes)
+    std::uint32_t fallback=0; // bit 31: engine B came from the CPU bridge during play; low bits: ds2d::MapRefusal / ObjRefusal
+    int tone=0;               // BLDCNT brightness of the map's planes (-16 black .. 16 white)
+    bool approximate=false;   // the tone also covers OBJ the DS leaves untouched (sprites left in the planes)
+};
+constexpr std::uint32_t kNative2dFallback=1u<<31;
+struct Native2dTotals {std::uint64_t images=0,native=0,fallbacks=0,toned=0,approximate=0,objects=0,object_refusals=0;std::uint32_t last_refusal=0;std::uint64_t scene=~0ull;};
+Native2dTotals native2d_totals;
+
+// BUILD164: the minimap's sprites as GPU quads. The PPU's native map
+// publication calls native_objects_take with its OBJ inputs (ntr::
+// ppu_native_objects_hook, native_map_objects_patch); the atlas
+// (ds2d::ObjCellAtlas) finds each sprite's cell by content, appending new
+// ones, and writes the quads into the capturing store. Console A/B switch:
+// sdmc:/3ds/sm64ds/sin-objetos-gpu.txt keeps the BUILD163 planes.
+struct NativeObjects {
+    ds2d::ObjCellAtlas atlas;
+    NativeMapStore* target=nullptr;const NativeMapStore* previous=nullptr;
+    bool taken=false;unsigned count=0;std::uint32_t refusal=0;
+    std::uint64_t input_serial=0,quads_serial=0,scene=~0ull;
+};
+NativeObjects* native_objects=nullptr;
+bool native_objects_take(const ds2d::ObjFrame& frame){
+    auto& o=*native_objects;
+    if(!o.target)return false;
+    const AffineImage* last=o.previous&&o.previous->image.objects_serial==o.quads_serial?&o.previous->image:nullptr;
+    // Same OBJ inputs as the quads of the last capture: the same quads.
+    if(frame.serial&&frame.serial==o.input_serial&&last&&last->object_count&&last->atlas_epoch==o.atlas.epoch()){
+        std::copy(o.previous->objects.begin(),o.previous->objects.begin()+last->object_count,o.target->objects.begin());
+        o.taken=true;o.count=last->object_count;o.refusal=0;return true;
+    }
+    // A new epoch writes the other buffer: only when the image the worker
+    // may still draw (the other store's) samples this one or none.
+    const bool may_reset=!o.previous||!o.previous->image.object_count||o.previous->image.atlas_epoch==o.atlas.epoch();
+    unsigned count=0;std::uint32_t refusal=0;
+    if(!o.atlas.place(frame,o.target->objects.data(),count,refusal,may_reset)){
+        o.taken=false;o.count=0;o.refusal=refusal;o.input_serial=0;return false;
+    }
+    bool same=last&&last->object_count==count&&last->atlas_epoch==o.atlas.epoch();
+    for(unsigned k=0;same&&k<count;++k){const auto& a=o.previous->objects[k];const auto& b=o.target->objects[k];
+        same=a.x==b.x&&a.y==b.y&&a.w==b.w&&a.h==b.h&&a.uv==b.uv&&a.before==b.before;}
+    if(!same)++o.quads_serial;
+    o.taken=true;o.count=count;o.refusal=0;o.input_serial=frame.serial;
+    return true;
+}
+// Before the PPU prepares the capturing store's map.
+void native_objects_begin(NativeMapStore& store,const NativeMapStore& previous,std::uint64_t scene){
+    static const bool enabled=[]{
+        if(!&ntr::ppu_native_objects_hook)return false;
+        if(const char* e=std::getenv("SM64DS_NATIVE_MAP_OBJECTS"))if(*e=='0')return false;
+#ifdef __3DS__
+        struct stat st;if(stat("sdmc:/3ds/sm64ds/sin-objetos-gpu.txt",&st)==0)return false;
+#endif
+        return true;}();
+    if(!enabled)return;
+    if(!native_objects){native_objects=new(std::nothrow) NativeObjects;
+        if(!native_objects){static bool reported=false;if(!reported){reported=true;std::puts("Native map objects: no memory, sprites stay in the planes");}return;}
+        ntr::ppu_native_objects_hook=native_objects_take;}
+    auto& o=*native_objects;
+    if(o.scene!=scene){o.scene=scene;o.atlas.forget();}
+    o.target=&store;o.previous=&previous;o.taken=false;o.count=0;o.refusal=0;
+}
+// After a native map publication: its quads and atlas, or none (the caller
+// points image.objects at the store's quads).
+void native_objects_publish(AffineImage& image){
+    image.objects=nullptr;image.object_count=0;image.atlas=nullptr;image.atlas_width=image.atlas_height=image.atlas_epoch=0;
+    image.atlas_generation=image.objects_serial=0;
+    if(!native_objects)return;
+    auto& o=*native_objects;o.target=nullptr;
+    if(!o.taken||!o.count)return;
+    image.object_count=o.count;image.atlas=o.atlas.pixels();
+    image.atlas_width=ds2d::ObjCellAtlas::width;image.atlas_height=o.atlas.height();image.atlas_epoch=o.atlas.epoch();
+    image.atlas_generation=o.atlas.generation();image.objects_serial=o.quads_serial;
+}
+// Old 3DS memory of the native bottom map, logged once per scene (BUILD139:
+// a kept 2.5 MB PPU way exhausted the heap). PPU raster: two heap copies of
+// the map; GPU: the map texture, 256x192 planes and one 1 MiB texture per
+// text layer, whose two linear copies the PPU keeps (ppu_text_layers.inc).
+// BUILD164: the OBJ atlas, two heap buffers and one GPU texture (linear).
+void native_2d_budget(const AffineImage& map,std::uint64_t scene){
+    auto& t=native2d_totals;if(t.scene==scene)return;t.scene=scene;
+    const unsigned raster=map.width*map.height*4u;unsigned layers=0;
+    for(unsigned k=0;k<map.layers;++k)layers+=map.layer[k].width*map.layer[k].height*4u;
+    const unsigned planes=2u*256u*192u*4u*(map.layers&&map.behind?2u:1u); // per store: foreground (+behind)
+    const unsigned atlas_heap=native_objects?unsigned(native_objects->atlas.bytes()):0u;
+    const unsigned atlas_gpu=native_objects?ds2d::ObjCellAtlas::width*native_objects->atlas.height()*4u:0u;
+    std::printf("Native 2D budget: scene=%llu map=%ux%u rasterHeapKiB=%u rasterGpuKiB=%u layers=%u layerLinearKiB=%u layerGpuKiB=%u planesKiB=%u planeGpuKiB=%u atlasHeapKiB=%u atlasGpuKiB=%u linearFree=%u vramFree=%u\n",
+        (unsigned long long)scene,map.width,map.height,2u*raster/1024u,raster/1024u,map.layers,2u*layers/1024u,layers/1024u,
+        planes/1024u,(256u*256u*4u*(map.layers?3u:2u)+512u*512u*4u)/1024u,atlas_heap/1024u,atlas_gpu/1024u,unsigned(linearSpaceFree()),unsigned(vramSpaceFree()));
+}
+Native2dFrame native_2d_present(int& brightness_other,bool native_map,bool gameplay,bool map_enabled,AffineImage* map,std::uint64_t scene){
+    Native2dFrame out;
+    (void)brightness_other; // BUILD164: master brightness only (the tone is per plane)
+    if(map){map->tone=0;map->tone_objects=false;}
+    if(!gameplay)return out;
+    auto& t=native2d_totals;++t.images;
+    if(!native_map||!map){
+        out.fallback=kNative2dFallback|(!map_enabled?std::uint32_t(ds2d::refuse_gpu_failed):
+            ntr::ppu_native_affine_refusal?ntr::ppu_native_affine_refusal():0u);
+        t.last_refusal=out.fallback;++t.fallbacks;
+    }else{
+        ++t.native;native_2d_budget(*map,scene);
+        if(map->object_count)++t.objects;
+        else if(native_objects&&native_objects->refusal){out.fallback=native_objects->refusal;t.last_refusal=out.fallback;++t.object_refusals;}
+        int admitted_tone=0;bool approximate=false;
+        if(ntr::ppu_native_affine_tone&&ntr::ppu_native_affine_tone(admitted_tone,approximate)){
+            // A held map keeps the last publication's decision; the factor
+            // follows the live registers (a fade moves every update).
+            const unsigned bldcnt=unsigned(ntr::io_read(0x04001050,2));
+            const auto live=ds2d::brightness_tone(std::uint32_t(ntr::io_read(0x04001000,4)),bldcnt,
+                unsigned(ntr::io_read(0x04001054,2)),false,false);
+            if(live.admitted)admitted_tone=live.brightness;
+            map->tone_objects=(bldcnt&0x10u)!=0;
+        }else admitted_tone=0;
+        if(admitted_tone){
+            // Sprites drawn as quads take the tone only as first targets
+            // (exact); sprites left in the planes take it with their BGs.
+            approximate=approximate&&!map->object_count;
+            map->tone=std::int8_t(admitted_tone);out.tone=admitted_tone;out.approximate=approximate;
+            ++t.toned;t.approximate+=approximate;
+        }
+        // Map raster pass, behind plane, text layers, foreground, sprites,
+        // sharp pass, the lower screen's plane, and the master tone quad.
+        out.draws=4u+map->layers+(map->layers&&map->behind?1u:0u)+map->object_count+(brightness_other?1u:0u);
+    }
+    if(native_diagnostics::verbose()&&t.images%300==0){
+        std::printf("Native 2D bottom: images=%llu native=%llu fallbacks=%llu toned=%llu approximate=%llu objects=%llu objectRefusals=%llu lastFallback=%08lx\n",
+            (unsigned long long)t.images,(unsigned long long)t.native,(unsigned long long)t.fallbacks,(unsigned long long)t.toned,
+            (unsigned long long)t.approximate,(unsigned long long)t.objects,(unsigned long long)t.object_refusals,(unsigned long)t.last_refusal);
+        if(native_objects){const auto& a=native_objects->atlas;
+            std::printf("Native map objects: cells=%u added=%llu resets=%llu epoch=%u height=%u hashedKiB=%llu\n",a.cells(),
+                (unsigned long long)a.added,(unsigned long long)a.resets,a.epoch(),a.height(),(unsigned long long)(a.hashed_bytes/1024u));}
+    }
+    return out;
+}
+// Receipt columns of one presented image. Texture bytes are every texture
+// this image uploaded: with no bank load in the frame (total_bank_loads
+// unchanged) they are 2D only (bridge planes, map, layers, interface).
+void native_2d_row(FrameTiming& row,const Native2dFrame& frame,std::uint64_t texture_bytes){
+    row.native_2d_draws=frame.draws;row.fallback_2d=frame.fallback;row.tone_2d=frame.tone;
+    row.upload_2d_bytes=std::uint32_t(std::min<std::uint64_t>(texture_bytes,0xffffffffu));
+}
+
 // ---- Render worker -----------------------------------------------------------
 // The game thread captures a SceneFrame and prepares the DS 2D candidate planes
 // (PPU cache, pinned while the worker reads them), then hands both to this
@@ -1079,25 +1369,31 @@ struct Job {
     unsigned selector_language=6;
     bool geometry=true,a_has_2d=false,reuse_a=false,reuse_b=true,native_2d=false;
     bool native_map=false;
+    bool hud=false;                              // BUILD165: the store's HUD quads stand for engine A's planes
     std::array<int,2> tone{};
     int geometry_tone=0;
     hooks::DialogueWindow dialogue_window{};
     std::optional<ntr::PpuPreparedCandidates> a,b;
+    ntr::PpuCandidateChange a_change{}; // BUILD160: what the PPU changed in a (identity null: unknown)
+    bool partial_2d=false;              // BUILD160: the bridge recomposed only a's changed rows
     int brightness_three=0,brightness_other=0;
     std::uint64_t update_ticks=0,source_2d_ticks=0,scene=0,frame=0;
     std::uint32_t dispcnt[2]{};
     bool sky_valid=false,sky_dirty=false,capture_head=false,interpolate=false,endpoint_only=false;
     bool sync=false,keep_history=false; // Lock FPS 60 waits for the LCD; pose history only when interpolating
     hooks::Statistics producer_stats{};
+    hooks::StageProfile capture_profile{};       // BUILD164: cumulative capture stage clocks (profile only)
     std::uint64_t skin_ticks=0,writers=0,dropped=0;
     std::uint64_t bridge_ticks=0,draw_ticks=0; // this job's worker scopes
     std::uint64_t game_active_start=0;           // runtime->game_active_ticks when the job began
     unsigned occurrences=0,quads=0;
+    Native2dFrame native2d{};                    // BUILD163 receipts (native_2d_present)
 };
 struct Worker {
     FrameTimeline timeline;
     SceneView diagnostic_view{}; // borrowed until the game captures again
     std::uint64_t last_load_ticks=0,last_producer_ticks=0,last_skin_ticks=0;
+    hooks::StageProfile last_capture_profile{};
     Thread thread=nullptr;LightEvent go{},done{};
     bool busy=false;
     bool ppu_pinned=false;
@@ -1106,6 +1402,10 @@ struct Worker {
     std::atomic<bool> quit{false},pending{false};
     std::atomic<bool> gpu_map_failed{false};
     std::uint64_t gpu_map_retry_at=0,gpu_map_scene=~0ull; unsigned gpu_map_retries=0; // game thread only
+    // BUILD165: the renderer can draw a BridgeHud (set after each draw); a
+    // HUD image was not shown (retried like the map, game thread fields).
+    std::atomic<bool> hud_ready{false},hud_failed{false};
+    std::uint64_t hud_retry_at=0,hud_scene=~0ull; unsigned hud_retries=0;
     Job job;
     PoseHistory* history=nullptr;
     SceneView endpoint_view{};
@@ -1129,69 +1429,238 @@ struct Worker {
 
 
     bool a_valid=false,b_valid=false,front_any=false,a_extend=false,b_extend=false,front_extend=false;
+    bool front_rides=false; // BUILD181: the front plane's text lies on back-plane content (Peach's letter)
     std::optional<ntr::PpuPreparedCandidates> last_a,last_b;
+    // BUILD160: what bridge->back/front were composed from, so the next job can
+    // recompose only the rows the PPU changed since (see compose_bridge).
+    struct Composed {const void* identity=nullptr;std::uint64_t generation=0;ntr::PpuCompositionState state{};
+        bool clean=false,geometry=false,encoded=false,view_encoded=false;} composed;
+    std::array<bool,ntr::SCREEN_H/8> front_band_any{};
+    // Bands composed but not yet uploaded by a successful draw (bit n = rows 8n..8n+7).
+    std::uint32_t pending_back=~0u,pending_front=~0u;
+    std::uint64_t partial_composes=0,full_composes=0,partial_rows=0;
 };
 Worker* worker=nullptr;
 
+// ---- BUILD165: native top HUD --------------------------------------------------
+// Engine A's in-game sprites (coins, power meter, red coins, timer) as GPU
+// quads over an OBJ cell atlas, drawn into both top 2x planes (ds2d_hud.hpp,
+// SceneRenderer::draw_hud) instead of PPU planes the CPU prepares, composes
+// and uploads. Console A/B switch: sdmc:/3ds/sm64ds/sin-hud-gpu.txt (or
+// SM64DS_NATIVE_HUD_OBJECTS=0) keeps the BUILD164 CPU planes.
+struct NativeHud {
+    ds2d::ObjCellAtlas atlas;
+    ds2d::HudScratch scratch;
+    std::array<AffineObject,128> last{};unsigned last_count=0,last_epoch=0;bool last_valid=false;
+    std::uint64_t quads_serial=0,scene=~0ull;
+    unsigned rows_epoch=~0u,rows=0,slack=0; // ds2d::hud_cell_rows of this epoch
+    ds2d::HudEdges edges{};bool edges_valid=false;
+    std::uint64_t edges_serial=0,edges_generation=0;std::uint32_t edges_backdrop=0;
+};
+NativeHud* native_hud=nullptr;
+struct NativeHudTotals {std::uint64_t images=0,native=0,fallbacks=0,changes=0;std::uint32_t last_refusal=0;} native_hud_totals;
+bool native_hud_enabled(){
+    static const bool enabled=[]{
+        bool on=true;
+        if(const char* e=std::getenv("SM64DS_NATIVE_HUD_OBJECTS"))if(*e=='0')on=false;
+#ifdef __3DS__
+        struct stat st;if(on&&stat("sdmc:/3ds/sm64ds/sin-hud-gpu.txt",&st)==0)on=false;
+#endif
+        std::printf("Native HUD: %s\n",on?"GPU quads":"CPU planes (switch)");
+        return on;}();
+    return enabled;
+}
+// Game thread, in place of engine A's PPU preparation: the capture's HUD
+// quads, or false with refusal (ds2d::HudRefusal | ObjRefusal bits << 15).
+bool native_hud_prepare(HudStore& store,const HudStore& previous,std::uint32_t disp,bool top,bool geometry,bool exact,
+                        std::uint64_t scene,std::uint64_t frames,std::uint32_t& refusal){
+    store.valid=false;refusal=0;
+    if(!native_hud_enabled()){refusal=ds2d::hud_off;return false;}
+    if(!top||!geometry){refusal=ds2d::hud_display;return false;}
+    if(exact||dialogue_window_view::owned.load(std::memory_order_acquire)){refusal=ds2d::hud_view;return false;}
+    auto& w=*worker;
+    if(w.hud_scene!=scene){w.hud_scene=scene;w.hud_retries=0;w.hud_retry_at=0;w.hud_failed.store(false,std::memory_order_release);}
+    else if(w.hud_failed.load(std::memory_order_acquire)){
+        if(!w.hud_retry_at)w.hud_retry_at=frames+300;
+        else if(frames>=w.hud_retry_at&&w.hud_retries<3){++w.hud_retries;w.hud_retry_at=0;w.hud_failed.store(false,std::memory_order_release);
+            std::printf("Native HUD: GPU path retry %u\n",w.hud_retries);}
+    }
+    if(!w.hud_ready.load(std::memory_order_acquire)||w.hud_failed.load(std::memory_order_acquire)){refusal=ds2d::hud_gpu;return false;}
+    const ds2d::HudRegisters registers{disp,std::uint16_t(ntr::io_read(0x04000008,2)),std::uint16_t(ntr::io_read(0x04000050,2))};
+    if(const auto display=ds2d::hud_display_refusal(registers)){refusal=display;return false;}
+    if(!native_hud){native_hud=new(std::nothrow) NativeHud;
+        if(!native_hud){static bool reported=false;if(!reported){reported=true;std::puts("Native HUD: no memory, CPU planes");}
+            refusal=ds2d::hud_objects;return false;}}
+    auto& h=*native_hud;
+    if(h.scene!=scene){h.scene=scene;h.atlas.forget();h.last_valid=false;}
+    ntr::ppu_sync_vram_views();
+    ds2d::ObjFrame frame;
+    if(const auto admitted=ds2d::hud_admit(registers,static_cast<const std::uint8_t*>(ntr::host_ptr(0x07000000)),
+        static_cast<const std::uint8_t*>(ntr::host_ptr(0x06400000)),static_cast<const std::uint16_t*>(ntr::host_ptr(0x05000200)),h.scratch,frame)){
+        refusal=admitted;return false;}
+    // A new epoch writes the other buffer: only when the image the worker
+    // may still draw (the other store's) samples this one or none.
+    const bool may_reset=!previous.valid||!previous.desc.count||previous.desc.atlas_epoch==h.atlas.epoch();
+    unsigned count=0;std::uint32_t object_refusal=0;
+    if(!h.atlas.place(frame,store.objects.data(),count,object_refusal,may_reset)){
+        refusal=ds2d::hud_receipt(ds2d::hud_objects,object_refusal)&~ds2d::kHudCpu;return false;}
+    bool same=h.last_valid&&h.last_count==count&&h.last_epoch==h.atlas.epoch();
+    for(unsigned k=0;same&&k<count;++k){const auto& a=h.last[k];const auto& b=store.objects[k];
+        same=a.x==b.x&&a.y==b.y&&a.w==b.w&&a.h==b.h&&a.uv==b.uv;}
+    if(!same){++h.quads_serial;++native_hud_totals.changes;std::copy(store.objects.begin(),store.objects.begin()+count,h.last.begin());
+        h.last_count=count;h.last_epoch=h.atlas.epoch();h.last_valid=true;}
+    const auto backdrop=ds2d::argb(*static_cast<const std::uint16_t*>(ntr::host_ptr(0x05000000)));
+    auto& d=store.desc;d={};
+    d.objects=store.objects.data();d.count=count;d.objects_serial=h.quads_serial;d.backdrop=backdrop;
+    if(h.rows_epoch!=h.atlas.epoch()){h.rows_epoch=h.atlas.epoch();h.rows=h.slack=0;}
+    if(count){d.atlas=h.atlas.pixels();d.atlas_width=ds2d::ObjCellAtlas::width;d.atlas_height=h.atlas.height();
+        d.atlas_epoch=h.atlas.epoch();d.atlas_generation=h.atlas.generation();
+        ds2d::hud_cell_rows(d.objects,count,d.atlas_height,h.rows,h.slack);d.atlas_rows=h.rows;d.atlas_slack=h.slack;}
+    if(!h.edges_valid||h.edges_serial!=h.quads_serial||h.edges_generation!=d.atlas_generation||h.edges_backdrop!=backdrop){
+        h.edges=ds2d::hud_edges(d.objects,count,d.atlas,d.atlas_width,d.atlas_height,backdrop);
+        h.edges_valid=true;h.edges_serial=h.quads_serial;h.edges_generation=d.atlas_generation;h.edges_backdrop=backdrop;}
+    store.extend_back=h.edges.back;store.extend_front=h.edges.front;store.valid=true;
+    return true;
+}
+// Receipt of one gameplay image whose engine A shows 2D: HUD quads (draws:
+// two per sprite, one per plane) or the CPU planes (fallback bit 30).
+void native_hud_note(Native2dFrame& frame,bool hud,std::uint32_t refusal,unsigned count){
+    auto& t=native_hud_totals;++t.images;
+    if(hud){++t.native;frame.draws+=2u*count;}
+    else{++t.fallbacks;t.last_refusal=ds2d::hud_receipt(refusal);frame.fallback|=t.last_refusal;}
+    if(native_diagnostics::verbose()&&t.images%300==0){
+        std::printf("Native HUD: images=%llu gpu=%llu cpu=%llu quadChanges=%llu lastFallback=%08lx",(unsigned long long)t.images,
+            (unsigned long long)t.native,(unsigned long long)t.fallbacks,(unsigned long long)t.changes,(unsigned long)t.last_refusal);
+        if(native_hud){const auto& a=native_hud->atlas;
+            std::printf(" cells=%u added=%llu resets=%llu epoch=%u height=%u hashedKiB=%llu",a.cells(),(unsigned long long)a.added,
+                (unsigned long long)a.resets,a.epoch(),a.height(),(unsigned long long)(a.hashed_bytes/1024u));}
+        std::printf("\n");
+    }
+}
+
 void compose_bridge(Job& job,SceneRenderer::Bridge2D& out){
     auto& w=*worker;
-    out.geometry=job.geometry;out.back=out.front=nullptr;out.back_dirty=out.front_dirty=false;out.other_dirty=false;
+    out.geometry=job.geometry;out.back=out.front=nullptr;out.hud=nullptr;out.back_dirty=out.front_dirty=false;out.other_dirty=false;
     out.geometry_tone_clip=job.dialogue_window.clip;out.geometry_tone=job.dialogue_window.brightness;
     if(job.a){w.last_a.reset();w.last_a.emplace(*job.a);}
     if(job.b){w.last_b.reset();w.last_b.emplace(*job.b);}
-    if(job.a_has_2d){
-        if(job.a){const auto& a=*job.a;
-            ntr::ppu_compose_candidates(a,bridge->zero,bridge->back,false);
-            w.a_valid=true;w.front_any=false;w.a_extend=uniform_edges(bridge->back);out.back_dirty=out.front_dirty=true;
-            if(job.geometry){
-                const unsigned gp=a.state.geometry_priority;const auto* layer=a.front_layer();const auto* priority=a.front_priority();bool any=false;
-                // Exact per-state decision table (bridge_policy). BUILD124:
-                // windows and per-OBJ alpha too; the pause and course-clear
-                // menus evaluated the whole policy per pixel (~35 ms per top
-                // screen on the Old 3DS).
-                static bridge_policy::ForegroundTable table;
-                table.configure(gp,a.state.blend,a.state.alpha,a.state.brightness);
-                const auto* back_layer=a.back_layer();const auto* back_priority=a.back_priority();
-                const auto* front=&a.front.px[0][0];const auto* resolved=&bridge->back.px[0][0];auto* out=&bridge->front.px[0][0];
-                const auto* window=a.state.has_windows?a.window_mask():nullptr;
-                const auto* obj_alpha=a.state.has_obj_alpha?a.front_obj_alpha():nullptr;
-                // One loop per input shape: only the arrays a frame has.
-                auto compose=[&](auto window_at,auto alpha_at){
-                    for(unsigned i=0;i<unsigned(ntr::SCREEN_W*ntr::SCREEN_H);++i){
-                        const auto value=table.pixel(front[i],resolved[i],layer[i],priority[i],back_layer[i],back_priority[i],window_at(i),alpha_at(i));
-                        out[i]=value;any|=value!=0;
+    job.partial_2d=false;
+    if(job.hud){
+        // BUILD165: the HUD quads stand for both top planes. The CPU planes
+        // compose in full when they return; their targets are expanded again.
+        const auto& hud=runtime->store[job.store].hud;
+        out.hud=&hud.desc;w.last_a.reset(); // no engine A candidates behind this image
+        w.a_valid=false;w.composed={};w.front_any=false;w.front_rides=false;w.front_band_any.fill(false);
+        w.pending_back=w.pending_front=~0u;
+        w.a_extend=hud.extend_back;w.front_extend=hud.extend_front;
+    }else if(job.a_has_2d){
+        if(job.a){const auto& a=*job.a;const auto& change=job.a_change;
+            constexpr unsigned W=ntr::SCREEN_W,H=ntr::SCREEN_H,bands=H/8;
+            const auto* window=a.state.has_windows?a.window_mask():nullptr;
+            const auto* obj_alpha=a.state.has_obj_alpha?a.front_obj_alpha():nullptr;
+            // BUILD160: recompose only the rows the PPU changed when both
+            // buffers hold exactly the generation this one was derived from,
+            // composed under the same state (composition reads only its own
+            // pixel). A HUD digit recomposed 256x192 planes: 24-26 ms of
+            // bridge+upload on the Old 3DS, 70% of the dropped images.
+            const bool clean=change.identity&&!a.state.window_cut&&!window&&!a.state.blank;
+            const auto& c=w.composed;
+            const auto same=[](const ntr::PpuCompositionState& x,const ntr::PpuCompositionState& y){
+                return x.blend==y.blend&&x.alpha==y.alpha&&x.brightness==y.brightness&&x.master==y.master&&
+                    x.geometry_priority==y.geometry_priority&&x.blank==y.blank&&x.has_geometry==y.has_geometry&&
+                    x.resolved==y.resolved&&x.has_windows==y.has_windows&&x.has_obj_alpha==y.has_obj_alpha&&
+                    x.semi_geometry==y.semi_geometry&&x.obj_first_blend==y.obj_first_blend&&x.semi_back==y.semi_back&&
+                    x.bg_first_blend==y.bg_first_blend&&!x.window_cut&&!y.window_cut;};
+            static const bool partial_enabled=[](){const char* e=std::getenv("SM64DS_PARTIAL_2D");return !e||*e!='0';}();
+            const bool partial=partial_enabled&&clean&&w.a_valid&&c.clean&&change.identity==c.identity&&
+                (change.generation==c.generation||change.base==c.generation)&&same(a.state,c.state)&&
+                job.geometry==c.geometry&&change.encoded==c.encoded&&a.front_alpha_encoded==c.view_encoded;
+            int x0=0,x1=int(W),y0=0,y1=int(H);
+            if(partial){
+                if(change.generation==c.generation)x0=x1=y0=y1=0; // a pure cache hit: nothing changed
+                else{x0=change.x0;x1=change.x1;y0=change.y0;y1=change.y1;}
+            }
+            std::uint32_t mask=0;
+            if(y0<y1&&x0<x1)for(unsigned band=unsigned(y0)/8;band<(unsigned(y1)+7)/8&&band<bands;++band)mask|=1u<<band;
+            if(partial){
+                ntr::ppu_compose_2d_base_rect(a,bridge->back,x0,x1,y0,y1);
+                ++w.partial_composes;w.partial_rows+=unsigned(y1>y0?y1-y0:0);job.partial_2d=true;
+            }else{
+                ntr::ppu_compose_2d_base(a,bridge->back);mask=~0u;++w.full_composes;
+                w.front_band_any.fill(false);
+            }
+            w.a_valid=true;w.a_extend=uniform_edges(bridge->back);
+            out.back_dirty=out.front_dirty=mask!=0;
+            w.pending_back|=mask;
+            if(job.geometry&&mask){
+                // Per row segment (partial) or per 8-row band (full), so each
+                // band keeps an exact 'has foreground' flag.
+                const auto segment=[&](unsigned y,unsigned xa,unsigned xb)->bool{
+                    const unsigned i=y*W+xa;
+                    const bridge_policy::ForegroundPlanes planes{&a.front.px[0][0]+i,&bridge->back.px[0][0]+i,
+                        a.front_layer()+i,a.front_priority()+i,a.back_layer()+i,a.back_priority()+i,
+                        window?window+i:nullptr,obj_alpha?obj_alpha+i:nullptr};
+                    return bridge_policy::compose_foreground(planes,&bridge->front.px[0][0]+i,xb-xa,
+                        a.state.geometry_priority,a.state.blend,a.state.alpha,a.state.brightness);};
+                if(partial){
+                    for(unsigned y=unsigned(y0);y<unsigned(y1);++y)segment(y,unsigned(x0),unsigned(x1));
+                    for(unsigned band=0;band<bands;++band)if((mask>>band)&1u){
+                        const auto* row=&bridge->front.px[band*8][0];bool any=false;
+                        for(unsigned k=0;k<W*8&&!any;++k)any=row[k]!=0;
+                        w.front_band_any[band]=any;
                     }
-                };
-                const auto no_window=[](unsigned){return 63u;};const auto no_alpha=[](unsigned){return 0u;};
-                const auto window_mask=[window](unsigned i){return unsigned(window[i]);};
-                const auto own_alpha=[obj_alpha](unsigned i){return unsigned(obj_alpha[i]);};
-                if(window&&obj_alpha)compose(window_mask,own_alpha);
-                else if(window)compose(window_mask,no_alpha);
-                else if(obj_alpha)compose(no_window,own_alpha);
-                else compose(no_window,no_alpha);
+                }else for(unsigned band=0;band<bands;++band){
+                    bool any=false;
+                    for(unsigned y=band*8;y<band*8+8;++y)any|=segment(y,0,W);
+                    w.front_band_any[band]=any;
+                }
+                bool any=false;for(const bool b:w.front_band_any)any|=b;
                 if(const auto* cut=a.state.window_cut)for(unsigned r=0;r<cut->count;++r){const auto& rect=cut->rects[r];any=true;
-                    for(unsigned y=rect.y0;y<rect.y1;++y)std::fill_n(&bridge->front.px[y][rect.x0],rect.x1-rect.x0,cut->color|0xff000000u);}
+                    for(unsigned y=rect.y0;y<rect.y1;++y){std::fill_n(&bridge->front.px[y][rect.x0],rect.x1-rect.x0,cut->color|0xff000000u);w.front_band_any[y/8]=true;}}
                 w.front_any=any;w.front_extend=uniform_edges(bridge->front);
+                // BUILD181: in 3D the back plane sits at infinite depth and the
+                // front plane on the LCD. Text written on a back-plane surface
+                // (Peach's letter: paper behind the 3D layer, words in front
+                // of it) must share the paper's depth or it floats above it.
+                // Rides: at least 90 % of the sampled front texels cover a
+                // back texel that is not the backdrop (the HUD and dialogue
+                // over the 3D world cover only the backdrop).
+                w.front_rides=false;
+                if(any){
+                    const auto backdrop=ds2d::argb(*static_cast<const std::uint16_t*>(ntr::host_ptr(0x05000000)))|0xff000000u;
+                    unsigned shown=0,over=0;
+                    for(unsigned y=0;y<H;y+=2)for(unsigned x=0;x<W;x+=2){
+                        if(!(bridge->front.px[y][x]>>24))continue;++shown;
+                        const auto b=bridge->back.px[y][x];if((b>>24)&&(b|0xff000000u)!=backdrop)++over;}
+                    w.front_rides=shown>=64&&over*10>=shown*9;
+                }
                 if(!w.front_extend&&!a.state.window_cut){
                     // Text four pixels from the edge must not disable the
                     // full-width BG0 effect. Extend only edge texels proven
                     // to be geometry's effect, never a foreground object.
                     w.front_extend=true;
-                    for(unsigned y=0;y<192&&w.front_extend;++y)for(unsigned x:{0u,255u}){
-                        const auto i=y*256+x;
-                        if(!bridge_policy::geometry_effect_edge(bridge->front.px[y][x],a.state.has_windows?a.window_mask()[i]:63,
+                    for(unsigned y=0;y<H&&w.front_extend;++y)for(unsigned x:{0u,W-1}){
+                        const auto i=y*W+x;
+                        if(!bridge_policy::geometry_effect_edge(bridge->front.px[y][x],window?window[i]:63,
                             a.state.blend,a.state.brightness))w.front_extend=false;
                     }
                 }
-            }
+                w.pending_front|=mask;
+            }else if(!job.geometry){w.front_any=false;w.front_rides=false;}
+            w.composed={change.identity,change.generation,a.state,clean,job.geometry,change.encoded,a.front_alpha_encoded};
+            if(!clean)w.composed.identity=nullptr;
         }
         if(w.a_valid){out.back=&bridge->back.px[0][0];if(job.geometry&&w.front_any)out.front=&bridge->front.px[0][0];}
-    }else w.a_valid=false;
-    if(job.native_map){w.b_valid=false;w.last_b.reset();out.other_affine=&runtime->store[job.store].map;}
-    else if(job.b){ntr::ppu_compose_candidates(*job.b,bridge->zero,bridge->other,false);w.b_valid=true;out.other_dirty=true;w.b_extend=uniform_edges(bridge->other);}
+        // Bands a failed or skipped upload still owes are sent with the next image.
+        out.back_dirty=out.back_dirty||w.pending_back!=0;out.front_dirty=out.front_dirty||w.pending_front!=0;
+        out.back_bands=w.pending_back;out.front_bands=w.pending_front;
+    }else{w.a_valid=false;w.composed={};}
+    if(job.native_map){w.b_valid=false;w.last_b.reset();out.other_affine=&runtime->store[job.store].map_store.image;}
+    else if(job.b){ntr::ppu_compose_2d_base(*job.b,bridge->other);w.b_valid=true;out.other_dirty=true;w.b_extend=uniform_edges(bridge->other);}
     out.other=w.b_valid?&bridge->other.px[0][0]:nullptr;
     out.extend_back=w.a_extend;out.extend_other=w.b_extend;
     out.extend_front=w.front_extend;
+    out.front_rides=w.a_valid&&w.front_any&&w.front_rides;
     out.brightness_three=job.brightness_three;out.brightness_other=job.brightness_other;
     // The title sky is a layer behind the logo/text, not a flat edge column.
     // Only engine B occupies the top panel in these menu scenes.
@@ -1213,15 +1682,26 @@ void record_presentation(std::uint64_t start,Error error){
     // Producer/skin clocks are cumulative game-thread scopes (profile only).
     row.producer=w.job.producer_stats.producer_ticks-std::min(w.job.producer_stats.producer_ticks,w.last_producer_ticks);
     row.skin=w.job.skin_ticks-std::min(w.job.skin_ticks,w.last_skin_ticks);
-    if(!w.job.endpoint_only){w.last_producer_ticks=w.job.producer_stats.producer_ticks;w.last_skin_ticks=w.job.skin_ticks;}
+    // BUILD164: the capture stages credited the same way (profile only).
+    row.profiled=runtime->timings;
+    {const auto& now=w.job.capture_profile;const auto& last=w.last_capture_profile;
+     row.capture_models=std::uint32_t(now.models>last.models?now.models-last.models:0);
+     for(unsigned k=0;k<row.capture.size();++k)
+         row.capture[k]=std::uint32_t(std::min<std::uint64_t>(now.ticks[k]>last.ticks[k]?now.ticks[k]-last.ticks[k]:0,0xffffffffu));}
+    if(!w.job.endpoint_only){w.last_producer_ticks=w.job.producer_stats.producer_ticks;w.last_skin_ticks=w.job.skin_ticks;
+        w.last_capture_profile=w.job.capture_profile;}
     row.matrices=std::uint32_t(gpu.matrix_uploads);row.light_rows=std::uint32_t(gpu.lighting_uniform_rows);
     row.upload_bytes=std::uint32_t(gpu.texture_upload_bytes+gpu.mesh_upload_bytes);row.material_binds=std::uint32_t(gpu.material_binds);
     row.pipeline_changes=std::uint32_t(gpu.pipeline_changes);row.shader_binds=std::uint32_t(gpu.shader_binds);
     {const auto overlap=__atomic_load_n(&runtime->game_active_ticks,__ATOMIC_RELAXED)-w.job.game_active_start;
      row.game_overlap=std::uint32_t(std::min<std::uint64_t>(overlap,0xffffffffu));}
-    row.stages=runtime->renderer.stage_ticks();
-    row.route_2d=(w.job.native_2d?1u:0u)|(w.job.a_has_2d?2u:0u)|(w.job.a?4u:0u)|(w.job.b?8u:0u)|(w.job.native_map?16u:0u)|(w.job.sky_valid?32u:0u);
+    row.stages=runtime->renderer.stage_ticks();row.render_detail=runtime->renderer.detail_ticks();
+    row.route_2d=(w.job.native_2d?1u:0u)|(w.job.a_has_2d&&!w.job.hud?2u:0u)|(w.job.a?4u:0u)|(w.job.b?8u:0u)|(w.job.native_map?16u:0u)|(w.job.sky_valid?32u:0u)|(w.job.partial_2d?64u:0u)|(w.job.hud?128u:0u);
+    native_2d_row(row,w.job.native2d,gpu.texture_upload_bytes);
     w.timeline.push(row);
+#ifdef SM64DS_FORGE_TEST
+    sm64ds_forge_frame(row);
+#endif
     w.last_load_ticks=resources.load_ticks;
     if(error!=Error::none||!native_diagnostics::verbose()){c={};return;}
     // Menu geometry is routed to the lower LCD. Keep the same interval and
@@ -1252,6 +1732,13 @@ void record_presentation(std::uint64_t start,Error error){
             c.previous_gpu_ms/c.count,c.max_previous_gpu_ms,c.intervals[(c.interval_count*95+99)/100-1]*ms,
             c.intervals[(c.interval_count*99+99)/100-1]*ms,unsigned(runtime->timings),
             c.base_count?c.source_2d_ticks*ms/c.base_count:0,c.max_source_2d_ticks*ms);
+        // BUILD168: the stereo depth of the last capture (read racily; the
+        // game thread writes it). screenDistance is in camera units.
+        if(const float slider=stereo_slider();slider>0.f){
+            const float unit=runtime->stereo_unit_w,screen_w=runtime->stereo_screen_w;
+            std::printf("Native stereo: slider=%.2f is3D=%u screenW=%.3f unitW=%.5f screenDistance=%.1f\n",
+                double(slider),unsigned(gfxIs3D()),double(screen_w),double(unit),unit>0?double(screen_w/unit):0.0);
+        }
         // Preserve the boundary interval: clearing last would hide one spike
         // out of every 120 images. Active wall time excludes only FrameBegin's
         // measured wait; GPU queue time belongs to the preceding submission.
@@ -1260,12 +1747,29 @@ void record_presentation(std::uint64_t start,Error error){
     }
 }
 void report_playable(Runtime& r,Error error,Screen three);
+bool new_pacing_enabled();
+// BUILD176 (New 3DS, worker on its own core): the exact image of a 60 FPS
+// pair follows the interpolated one on the worker, and each image starts the
+// GPU at its first cleared pass. citro3d only starts the GPU at FrameEnd and
+// the endpoint waited for the game thread's intermediate VBlank: with the 3D
+// on, CPU and GPU time added up past one refresh per image (B175, New 3DS:
+// about 31 images/s). SM64DS_NEW_CHAIN=0 (env.txt, .3dsx) restores B175.
+bool new_chain(){
+    static const bool on=[](){const char* e=std::getenv("SM64DS_NEW_CHAIN");return !e||*e!='0';}();
+    return on&&worker&&!worker->shares_game_core&&new_pacing_enabled();
+}
 void run_job(){
     auto& r=*runtime;auto& job=worker->job;auto& s=r.stats;
     const auto start=svcGetSystemTick();
     job.game_active_start=__atomic_load_n(&r.game_active_ticks,__ATOMIC_RELAXED);
+    const bool chain=new_chain();
+    r.renderer.set_early_kick(chain);
     if(job.endpoint_only){
-        r.renderer.set_pace(r.pace||job.sync);r.renderer.set_late_pace(false);
+        // BUILD176, chained: the fence moves before the LCD copies (the GPU
+        // draws while the interpolated image waits for its refresh) and only
+        // the 3D screen is drawn; the other LCD keeps the pair's first image.
+        r.renderer.set_pace(r.pace||(job.sync&&!chain));r.renderer.set_late_pace(chain);
+        r.renderer.set_three_only(chain);
         if(job.native_2d)r.renderer.clear_bridge_2d();else r.renderer.bridge_2d(worker->endpoint_planes);
         r.renderer.screen_tone(job.tone[0],job.tone[1]);
         r.renderer.geometry_tone(job.geometry_tone);
@@ -1280,6 +1784,7 @@ void run_job(){
         // before the LCD ever shows it. It is blocked time, not CPU.
         const auto error=overlap?r.renderer.draw_second(worker->endpoint_view,job.three,true,worker->raised_priority,worker->normal_priority):
             r.renderer.draw(worker->endpoint_view,job.three);
+        r.renderer.set_three_only(false);
         if(overlap&&error==Error::none)++worker->overlapped_frames;
         job.bridge_ticks=0;job.draw_ticks=svcGetSystemTick()-draw_start;
         if(error==Error::none){worker->history->remember(worker->endpoint_view);++worker->endpoint_frames;}
@@ -1321,7 +1826,7 @@ void run_job(){
 #ifdef SM64DS_NATIVE_INTERFACE_RUNTIME
     for(unsigned c=0;c<2;++c){auto& p=images[c];int width=0,height=0;
         const auto* pixels=enhance_runtime::overlay_image(c,p.revision,width,height);
-        if(pixels)p.image={pixels,std::size_t(width)*height,unsigned(width),unsigned(height),unsigned(width)};
+        if(pixels){p.image={pixels,std::size_t(width)*height,unsigned(width),unsigned(height),unsigned(width)};p.opacity=enhance_runtime::overlay_opacity(c);}
     }
 #endif
     // Test mode status strip (channel 1) and final panel (channel 0) replace
@@ -1348,9 +1853,20 @@ void run_job(){
             middle=worker->history->blended_parts()!=0;
         // On the game's core the LCD fence is applied to the second image
         // only (submit_overlapped): waiting here would idle the shared core.
-        r.renderer.set_pace(r.pace||(middle&&job.sync&&!worker->shares_game_core));
-        r.renderer.set_late_pace(middle&&job.sync&&worker->shares_game_core);
+        // BUILD176: chained on the New 3DS, the fence waits before the copies
+        // only, so the CPU and GPU build this image during the previous one's
+        // refresh.
+        r.renderer.set_pace(r.pace||(middle&&job.sync&&!worker->shares_game_core&&!chain));
+        r.renderer.set_late_pace(middle&&job.sync&&(worker->shares_game_core||chain));
         const auto draw_start=svcGetSystemTick();error=r.renderer.draw(presentation,job.three,images);job.draw_ticks=svcGetSystemTick()-draw_start;s.draw_ticks+=job.draw_ticks;
+        // BUILD160: bands are owed until an upload of that plane succeeded.
+        if(r.renderer.bridge_plane_uploaded(0))worker->pending_back=0;
+        if(r.renderer.bridge_plane_uploaded(1))worker->pending_front=0;
+        // BUILD165: a HUD the renderer did not show sends the next images to
+        // the CPU planes (retried later, game thread).
+        worker->hud_ready.store(r.renderer.bridge_hud_ready(),std::memory_order_release);
+        if(job.hud&&(error!=Error::none||!r.renderer.bridge_hud_drawn())&&!worker->hud_failed.exchange(true,std::memory_order_acq_rel))
+            std::printf("Native HUD: not drawn (status=%s); CPU planes next frame\n",describe(error));
         if(error!=Error::none&&job.native_map){
             worker->gpu_map_failed.store(true,std::memory_order_release);
             std::printf("Native map publication failed: status=%s; CPU fallback next frame\n",describe(error));
@@ -1452,7 +1968,9 @@ void run_job(){
     // BUILD134: on the game's core the exact second image cannot wait for the
     // game thread's intermediate display event (the worker would still be
     // drawing and the image was dropped): it follows the interpolated one.
-    if(worker->endpoint_pending&&worker->shares_game_core){job.endpoint_only=true;run_job();}
+    // BUILD176: on the New 3DS too (chained), so the endpoint never waits for
+    // the game thread's display event and the pair fits two refreshes.
+    if(worker->endpoint_pending&&(worker->shares_game_core||chain)){job.endpoint_only=true;run_job();}
 }
 void worker_main(void*){
     auto& w=*worker;
@@ -1483,6 +2001,85 @@ void release_host_caches(const char* why){
     // map is prepared, never held from a store.
     if(ntr::ppu_release_text_snapshots())map_hold_blocked=true;
 }
+}
+// ---- data.sm64ds level preload (BUILD163) -----------------------------------
+// The package device (packed_assets_3ds.hpp) reads a level's companion files,
+// sound files and learned units into RAM at the level's scene change, follows
+// the files the DS level load opens, and, after the first updates, returns
+// the native banks to upload before play. They are uploaded here on the game
+// thread, with the screen still black, so play reads neither the SD nor
+// loads banks on the shared core. Weak: labs link without the device.
+extern "C" void sm64ds_package_scene(unsigned next_scene,int level) __attribute__((weak));
+extern "C" unsigned sm64ds_package_level_ready(std::uint32_t* ids,unsigned max,unsigned* bytes) __attribute__((weak));
+extern "C" void sm64ds_package_level_play() __attribute__((weak));
+extern unsigned short data_02092664; // next scene (3: level)
+extern signed char data_02092110;    // level id of that scene
+namespace {
+// Completed updates of a new level scene before its banks are uploaded: the
+// stage and its object list spawn (and open their files) in the first ones.
+constexpr unsigned kLevelLoadUpdates=2;
+// Banks uploaded before play: at most this many (the renderer keeps 64 models
+// and 8 image banks resident; the rest of the level's banks wait in RAM).
+constexpr unsigned kLevelWarmBanks=48;
+unsigned level_load_updates=0; // 0: no level load window open
+int level_preload_level=-1;    // level of the open load window
+void level_preload_scene_changed(){
+    const unsigned next=data_02092664;
+    // BUILD167: cover the new level in the colour the game was fading
+    // through (master brightness, else the BLDCNT brighten/darken mode).
+    if(next==3){
+        int sign=master_brightness(0x0400006c);
+        if(!sign){const unsigned mode=(unsigned(ntr::io_read(0x04000050,2))>>6)&3u;sign=mode==2?1:-1;}
+        level_cover.begin(sign,!sm64ds_package_scene);level_cover_tick=0;
+        std::printf("Entry cover: level=%d colour=%s\n",int(data_02092110),sign>0?"white":"black");
+    }else level_cover.cancel();
+    if(!sm64ds_package_scene)return;
+    sm64ds_package_scene(next,int(data_02092110));
+    level_load_updates=next==3?1:0;level_preload_level=next==3?int(data_02092110):-1;
+}
+// SM64DS_LEVEL_WARM=0 (env.txt, .3dsx): no upload before play (A/B of GPU
+// placement); the banks still load from RAM on first use.
+bool level_warm_enabled(){static const bool on=[](){const char* e=std::getenv("SM64DS_LEVEL_WARM");return !e||*e!='0';}();return on;}
+void level_preload_warm(Runtime& r,const std::uint32_t* ids,unsigned count,unsigned bytes){
+    const auto start=svcGetSystemTick();
+    unsigned queued=0,refused=0,rounds=0;Error status=Error::none;
+    wait_worker();
+    // Placement: model and image banks are textures/buffers in linear FCRAM
+    // (C3D_TexInit, linearAlloc); VRAM only holds render targets. The deltas
+    // show where the warm put its bytes.
+    const auto before=r.renderer.backend_metrics();
+    const std::size_t linear_before=linearSpaceFree(),vram_before=vramSpaceFree();
+    for(unsigned i=0;i<count;){
+        unsigned in_round=0;
+        for(;i<count&&in_round<16;++i){
+            const std::uint32_t id=ids[i]&0x7fffffffu;Error e;
+            if(ids[i]&0x80000000u)e=r.renderer.preload_image_bank(id);
+            else{e=r.renderer.preload_model(id);if(e==Error::invalid_data)e=r.renderer.preload_canvas(id);}
+            if(e==Error::none){++queued;++in_round;}else ++refused;
+        }
+        if(!in_round)continue;
+        const auto error=r.renderer.warm(r.scene);++rounds;
+        if(error!=Error::none){status=error;break;}
+    }
+    const auto& after=r.renderer.backend_metrics();
+    const auto delta=[](std::size_t a,std::size_t b){return long(a>=b?long((a-b)/1024):-long((b-a)/1024));};
+    std::printf("Preload warm level=%d banks=%u queued=%u refused=%u KiB=%u rounds=%u ms=%.1f status=%s "
+        "renderLinearKiB=%+ld renderVramKiB=%+ld linearFreeKiB=%u(%+ld) vramFreeKiB=%u(%+ld)\n",level_preload_level,count,queued,
+        refused,bytes/1024,rounds,double(svcGetSystemTick()-start)*1000.0/double(SYSCLOCK_ARM11),describe(status),
+        delta(after.live_linear_bytes,before.live_linear_bytes),delta(after.live_vram_bytes,before.live_vram_bytes),
+        unsigned(linearSpaceFree()/1024),delta(linearSpaceFree(),linear_before),unsigned(vramSpaceFree()/1024),delta(vramSpaceFree(),vram_before));
+}
+void level_preload_update(){
+    if(!level_load_updates||++level_load_updates<=kLevelLoadUpdates)return;
+    level_load_updates=0;
+    if(!sm64ds_package_level_ready){level_cover.warmed();return;}
+    static std::uint32_t ids[kLevelWarmBanks];unsigned bytes=0;
+    wait_worker(); // the package reads followed members into RAM while no render job runs
+    const unsigned count=sm64ds_package_level_ready(ids,level_warm_enabled()?kLevelWarmBanks:0,&bytes);
+    if(runtime&&runtime->graphics&&runtime->playable&&count)level_preload_warm(*runtime,ids,count,bytes);
+    if(sm64ds_package_level_play)sm64ds_package_level_play();
+    level_cover.warmed();level_cover_tick=0; // the warm's own stall is not a play update
+}
 bool poll_render_worker(){
     if(!worker||!worker->busy)return true;
     if(!LightEvent_TryWait(&worker->done))return false;
@@ -1505,6 +2102,22 @@ bool wait_worker_for(s64 ns){
 // free). That tail may overlap the next update: the update is not dropped
 // for it, and its presentation waits for it, bounded.
 constexpr s64 kTailWaitNs=4000000LL;
+// BUILD161 New 3DS pacing (worker on its own core). SM64DS_NEW_PACING=0
+// (env.txt, .3dsx) restores BUILD 160: drop at once, never back off.
+bool new_pacing_enabled(){static const bool on=[](){const char* e=std::getenv("SM64DS_NEW_PACING");return !e||*e!='0';}();return on;}
+struct NewWait{std::uint64_t waits=0,hits=0;} new_wait;
+// The game thread waits at most what is left of its period (minus 2 ms,
+// at most 8 ms) for a worker on another core before dropping the update.
+bool new_present_wait(const Runtime& r){
+    if(!worker||worker->shares_game_core||!new_pacing_enabled()||!r.stats.begin_tick)return false;
+    constexpr std::uint64_t period=std::uint64_t(SYSCLOCK_ARM11)*560190ull*2ull/33513982ull;
+    const auto elapsed=svcGetSystemTick()-r.stats.begin_tick,margin=std::uint64_t(SYSCLOCK_ARM11/500);
+    if(elapsed+margin>=period)return false;
+    const auto budget=std::min<std::uint64_t>(period-elapsed-margin,SYSCLOCK_ARM11/125);
+    ++new_wait.waits;
+    const bool done=wait_worker_for(s64(budget*1000000000ull/SYSCLOCK_ARM11));
+    new_wait.hits+=done;return done;
+}
 bool render_worker_in_tail(){return worker&&worker->busy&&worker->shares_game_core&&runtime&&runtime->renderer.second_tail();}
 // BUILD137: liveness of the render worker on a shared core (Old 3DS). The
 // worker runs on core 0 below the game thread, so it only draws while the
@@ -1693,10 +2306,13 @@ int present_playable(){
     }
     std::uint64_t phase_tick[8]{start};
     if(exact_capture)wait_worker();
-    else if(!poll_render_worker()&&!(render_worker_in_tail()&&wait_worker_for(kTailWaitNs))){
+    else if(!poll_render_worker()&&!(render_worker_in_tail()&&wait_worker_for(kTailWaitNs))&&!new_present_wait(r)){
         if(frame.seal(true,0)==Error::none)frame.release();
         ++r.recovery_skips;r.recovery_cut=true;++r.unpresented;++r.busy_drops;
-        if(worker->shares_game_core&&worker->job.interpolate)interpolation_missed();
+        // BUILD161: New 3DS too. A worker on its own core that misses the
+        // pair used to drop an update every few frames (Lock 60 at 40-50 FPS
+        // with judder, Discord reports): steady 30 for a while instead.
+        if(worker->job.interpolate&&(worker->shares_game_core||new_pacing_enabled()))interpolation_missed();
         return 1;
     }
     if(worker->shares_game_core){auto& b=interpolation_budget;
@@ -1710,11 +2326,15 @@ int present_playable(){
         worker->image_ticks=worker->image_cpu_ticks=worker->second_ticks=worker->second_cpu_ticks=0;
         if(worker->job.interpolate&&++b.streak>=60){b.streak=0;b.backoff=8;}
     }
+    else if(new_pacing_enabled()&&worker->job.interpolate&&++interpolation_budget.streak>=60){interpolation_budget.streak=0;interpolation_budget.backoff=miss_base();}
     if(worker->endpoint_pending){
         // A newer simulation capture supersedes an unsubmitted endpoint.
         // The midpoint job has completed, so its borrowed store is free now.
         r.store[worker->job.store].frame.release();worker->endpoint_pending=false;
         worker->history->reset();r.recovery_cut=true;
+        // BUILD161: on the New 3DS a midpoint that outlived the intermediate
+        // VBlank loses its exact image: count it as a missed pair.
+        if(!worker->shares_game_core&&new_pacing_enabled())interpolation_missed();
     }
     // DS 2D candidates (game memory) are read here, on the game thread.
     phase_tick[1]=svcGetSystemTick();
@@ -1731,6 +2351,7 @@ int present_playable(){
         }
     }
     if(fog_experiment&&r.camera_valid)frame.fog(read_fog(),r.camera);
+    frame.stereo_depth(r.stereo_screen_w,r.stereo_unit_w,r.stereo_depth_a,r.stereo_depth_b);
     const auto seal=frame.seal(true,0);
     phase_tick[3]=svcGetSystemTick();
     const bool shown=((disp>>16)&3)==1&&!(disp&0x80);
@@ -1741,10 +2362,18 @@ int present_playable(){
     // prepare into the other way while its GPU work continues.
     static bool a_cached=false,b_cached=false,last_geometry=false;
     std::optional<ntr::PpuPreparedCandidates> a,b;
+    ntr::PpuCandidateChange a_change{};
     const bool needs_a=capture_head||a_has_2d||(disp&0xe000)||unsigned(ntr::io_read(0x04000050,2));
-    if(!r.native_menu&&needs_a&&(!a_cached||last_geometry!=geometry||!ntr::ppu_prepared_inputs_unchanged(ntr::ENGINE_A))){
+    // BUILD165: the in-game HUD as GPU quads; engine A's PPU planes only
+    // for what it refuses (prepared in full: a_cached is false meanwhile).
+    std::uint32_t hud_refusal=0;bool hud=false;
+    if(!r.native_menu&&needs_a)hud=native_hud_prepare(r.store[r.cap].hud,r.store[r.cap^1u].hud,disp,three==Screen::top,geometry,
+        exact_capture||(ntr::io_read(0x04000064,4)&0x80000000u)||ntr::io_display_capture(),r.scene,r.frames,hud_refusal); // a DS display capture reads the PPU's picture
+    else r.store[r.cap].hud.valid=false;
+    if(!hud&&!r.native_menu&&needs_a&&(!a_cached||last_geometry!=geometry||!ntr::ppu_prepared_inputs_unchanged(ntr::ENGINE_A))){
         if(r.timings)note_engine_a_prepare(r.frames,r.scene,!a_cached||last_geometry!=geometry);
         a.emplace(ntr::ppu_prepare_candidates_cached(ntr::ENGINE_A));
+        a_change=ntr::ppu_candidate_change(ntr::ENGINE_A,*a); // BUILD160: same cache state as the view
     }
     phase_tick[4]=svcGetSystemTick();
     // Authored PICA laboratory: 60 transforms, exact sharp-image LCD parity.
@@ -1772,27 +2401,23 @@ int present_playable(){
     // the sealed store the worker only reads) for up to two updates.
     static unsigned map_hold=0;static bool map_previous=false;static std::uint64_t map_scene=0;
     if(map_scene!=r.scene||map_hold_blocked){map_scene=r.scene;map_hold=0;map_previous=false;map_hold_blocked=false;}
-    const bool hold_layers=r.store[r.cap^1u].map.layers==0||(r.store[r.cap].map_behind&&r.store[r.cap^1u].map_behind);
+    auto& store=r.store[r.cap].map_store;
+    const auto& previous=r.store[r.cap^1u].map_store;
+    const bool hold_layers=!previous.image.layers||(store.behind&&previous.behind);
     if(gpu_map&&!worker->gpu_map_failed.load(std::memory_order_acquire)&&!r.native_menu&&three==Screen::top&&
-       map_hold&&map_previous&&valid(r.store[r.cap^1u].map)&&hold_layers&&!capture_head&&!exact_image_owed(r)){
-        --map_hold;auto& store=r.store[r.cap];const auto& previous=r.store[r.cap^1u];
-        store.map_foreground=previous.map_foreground;store.map=previous.map;store.map.foreground=&store.map_foreground.px[0][0];
-        // BUILD140: this buffer now holds the other one's pixels; its own
-        // restore state (overlay, OBJ boxes, serial) must not be reused.
-        // BUILD142: it takes the other buffer's state instead (forgetting it
-        // made every preparation after a held image a full redraw).
-        ntr::ppu_native_affine_clone(store.map_foreground,previous.map_foreground);
-        if(store.map.layers){*store.map_behind=*previous.map_behind;store.map.behind=&store.map_behind->px[0][0];
-            ntr::ppu_native_affine_clone(*store.map_behind,*previous.map_behind);}
+       map_hold&&map_previous&&valid(previous.image)&&hold_layers&&!capture_head&&!exact_image_owed(r)){
+        --map_hold;
+        store.hold(previous);
         native_map=true;
     }else if(gpu_map&&!worker->gpu_map_failed.load(std::memory_order_acquire)&&!r.native_menu&&three==Screen::top){
-        auto& store=r.store[r.cap];ntr::PpuGpuAffineLayer map{};
+        ntr::PpuGpuAffineLayer map{};
         // BUILD141: a behind plane lets the PPU hand its text layers to the GPU.
-        if(!store.map_behind){static bool failed=false;
-            if(!failed&&(store.map_behind=static_cast<ntr::Framebuffer*>(linearAlloc(sizeof(ntr::Framebuffer)))))std::memset(static_cast<void*>(store.map_behind),0,sizeof(ntr::Framebuffer));
+        if(!store.behind){static bool failed=false;
+            if(!failed&&(store.behind=static_cast<ntr::Framebuffer*>(linearAlloc(sizeof(ntr::Framebuffer)))))std::memset(static_cast<void*>(store.behind),0,sizeof(ntr::Framebuffer));
             else failed=true;}
         const auto map_start=svcGetSystemTick();
-        native_map=ntr::ppu_prepare_native_affine(ntr::ENGINE_B,store.map_foreground,map,store.map_behind);
+        native_objects_begin(store,previous,r.scene);
+        native_map=store.prepare(map);
         const auto map_ticks=svcGetSystemTick()-map_start;
         map_hold=native_map&&map_ticks>SYSCLOCK_ARM11/125?2u:native_map&&map_ticks>SYSCLOCK_ARM11/200?1u:0u;
         // BUILD141: a cheap map (GPU text layers) is refreshed every update,
@@ -1807,18 +2432,19 @@ int present_playable(){
             // already missed the period: images every 2-3-3 refreshes).
             if(b.image_cpu_ticks&&last_update_ticks+b.image_cpu_ticks>period*75/100)map_hold=2;
         }
-        if(native_map){store.map={map.raster,&store.map_foreground.px[0][0],map.raster_generation,
+        if(native_map){store.image={map.raster,&store.foreground.px[0][0],map.raster_generation,
             unsigned(map.width),unsigned(map.height),map.ref_x,map.ref_y,map.pa,map.pb,map.pc,map.pd,map.backdrop,map.wrap};
             // BUILD129: OBJ bands + overlay base, so the upload compares only those.
             const std::uint32_t* base=nullptr;std::uint64_t base_generation=0;
-            store.map.foreground_bands=ntr::ppu_native_affine_bands(store.map_foreground,&base,&base_generation);
-            store.map.foreground_base=base;store.map.foreground_base_generation=base_generation;
-            static std::uint64_t map_serial=0;store.map.serial=++map_serial;
-            if(map.text_count&&store.map_behind){
+            store.image.foreground_bands=ntr::ppu_native_affine_bands(store.foreground,&base,&base_generation);
+            store.image.foreground_base=base;store.image.foreground_base_generation=base_generation;
+            static std::uint64_t map_serial=0;store.image.serial=++map_serial;
+            if(map.text_count&&store.behind){
                 for(unsigned k=0;k<map.text_count;++k){const auto& t=map.text[k];
-                    store.map.layer[k]={t.raster,t.key,unsigned(t.width),unsigned(t.height),t.hofs,t.vofs};}
-                store.map.layers=map.text_count;store.map.behind=&store.map_behind->px[0][0];
-            }}
+                    store.image.layer[k]={t.raster,t.key,unsigned(t.width),unsigned(t.height),t.hofs,t.vofs};}
+                store.image.layers=map.text_count;store.image.behind=&store.behind->px[0][0];
+            }
+            native_objects_publish(store.image);if(store.image.object_count)store.image.objects=store.objects.data();}
     }
     map_previous=native_map;
     phase_tick[5]=svcGetSystemTick();
@@ -1838,7 +2464,7 @@ int present_playable(){
         const auto b_ticks=svcGetSystemTick()-b_start;
         b_hold=b_ticks>SYSCLOCK_ARM11/125?2u:b_ticks>SYSCLOCK_ARM11/200?1u:0u; // over 8 ms: 10 Hz; over 5 ms: 15 Hz
     }
-    a_cached=!r.native_menu&&needs_a;b_cached=!r.native_menu&&!native_map;last_geometry=geometry;
+    a_cached=!r.native_menu&&needs_a&&!hud;b_cached=!r.native_menu&&!native_map;last_geometry=geometry;
     phase_tick[6]=svcGetSystemTick();
     if(r.frames%120==0&&native_diagnostics::verbose())std::printf("Native 2D map: frame=%llu gpu=%u fallback=%u\n",(unsigned long long)r.frames,unsigned(native_map),unsigned(!r.native_menu&&!native_map));
     // BUILD139: where the game thread's 2D preparation goes (the opening's
@@ -1857,7 +2483,22 @@ int present_playable(){
                 (unsigned long long)full,(unsigned long long)tiles,(unsigned long long)hits,(unsigned long long)direct);
         }
     }
-    const int brightness_three=master_brightness(0x0400006c),brightness_other=master_brightness(0x0400106c);
+    // The opening skip darkens both screens on top of the game's own
+    // master brightness (the darker of the two wins; -16 is black).
+    const int skip_dark=sm64ds_intro_skip_darkness?sm64ds_intro_skip_darkness():0;
+    // BUILD167: the level entry cover (entry_cover.hpp) advances once per
+    // presented update; an update is on time when it followed the previous
+    // one within 40 ms (no load or warm stall between them).
+    {const auto now=svcGetSystemTick();
+     if(level_cover.phase!=entry_cover::Cover::idle){
+        const bool on_time=level_cover_tick&&now-level_cover_tick<=std::uint64_t(SYSCLOCK_ARM11)/25u;
+        const auto before=level_cover.phase;level_cover.update(on_time);
+        if(before==entry_cover::Cover::holding&&level_cover.phase!=before)
+            std::printf("Entry cover lifted: updates=%u warm=%u\n",level_cover.held,unsigned(level_cover.warm));
+     }
+     level_cover_tick=now;}
+    const auto skip_tone=[skip_dark](int tone){tone=level_cover.apply(tone);return skip_dark>0&&tone>-skip_dark?-skip_dark:tone;};
+    const int brightness_three=skip_tone(master_brightness(0x0400006c)),brightness_other=skip_tone(master_brightness(0x0400106c));
     // Obtain the background before animated OBJ insertion. The final two
     // candidates can both be foreground, hiding the sky for a single pixel
     // and making the entire widescreen strip disappear. Copy only the owned
@@ -1909,20 +2550,43 @@ int present_playable(){
     job.sync=mode.sync&&worker->sync_interpolation;
     job.keep_history=mode.interpolate&&interpolate;
     job.interpolate=job.keep_history&&cadence==2&&geometry&&!capture_head&&!r.recovery_cut;
+    const bool was_cut=r.recovery_cut; // BUILD179: pacing reasons (SM64DS_GPU_PASSES=1)
     r.recovery_cut=false;
     job.endpoint_only=false;
     job.capture_head=capture_head;if(capture_head)head_canvas->requested=false;
-    job.store=r.cap;job.three=three;job.geometry=geometry;job.a_has_2d=needs_a;
+    job.store=r.cap;job.three=three;job.geometry=geometry;job.a_has_2d=needs_a;job.hud=hud;
     job.dispcnt[0]=disp;job.dispcnt[1]=std::uint32_t(ntr::io_read(0x04001000,4));
     job.a.reset();job.b.reset();if(a)job.a.emplace(*a);if(b)job.b.emplace(*b);
+    job.a_change=a_change;
     job.brightness_three=brightness_three;job.brightness_other=brightness_other;
+    job.native2d=native_2d_present(job.brightness_other,native_map,three==Screen::top&&!r.native_menu,
+        gpu_map&&!worker->gpu_map_failed.load(std::memory_order_acquire),native_map?&store.image:nullptr,r.scene);
+    if(three==Screen::top&&!r.native_menu&&needs_a)native_hud_note(job.native2d,hud,hud_refusal,hud?r.store[r.cap].hud.desc.count:0u);
     job.sky_dirty=sky_valid&&(!job.sky_valid||std::memcmp(&r.store[r.cap].sky,&r.store[r.cap^1u].sky,sizeof(ntr::Framebuffer))!=0);
     job.sky_valid=sky_valid;
     job.producer_stats=hooks::statistics();job.skin_ticks=hooks::skin_ticks;job.writers=r.writers;
+    job.capture_profile=hooks::stage_profile;
     job.update_ticks=(r.stats.begin_tick?start-r.stats.begin_tick:0)+(prepared-start);
     last_update_ticks=job.update_ticks;
     // After update_ticks is known: on a shared core the pair must fit.
+    bool held=false;
     if(job.interpolate&&worker->shares_game_core&&!interpolation_fits(job.update_ticks))job.interpolate=false;
+    // BUILD161: New 3DS (own core) holds 30 after a missed pair.
+    else if(job.interpolate&&!worker->shares_game_core&&new_pacing_enabled()&&interpolation_budget.hold){--interpolation_budget.hold;job.interpolate=false;held=true;}
+    // BUILD179: why an update gets no 60 FPS pair, every 300 updates, with
+    // the slow updates behind the misses (SM64DS_GPU_PASSES=1 only).
+    {static const bool pace_log=[](){const char* e=std::getenv("SM64DS_GPU_PASSES");return e&&*e=='1';}();
+     if(pace_log&&job.keep_history){
+        static unsigned n=0,pair=0,hold=0,cad=0,cut=0,geo=0,head=0,fit=0,slow12=0,slow16=0;static std::uint64_t umax=0,drops0=0,miss0=0;
+        ++n;if(job.interpolate)++pair;else if(cadence!=2)++cad;else if(was_cut)++cut;else if(!geometry)++geo;else if(capture_head)++head;else if(held)++hold;else ++fit;
+        const auto ms12=std::uint64_t(SYSCLOCK_ARM11/1000.0*12.0),ms16=std::uint64_t(SYSCLOCK_ARM11/1000.0*16.0);
+        slow12+=job.update_ticks>ms12;slow16+=job.update_ticks>ms16;umax=std::max<std::uint64_t>(umax,job.update_ticks);
+        if(n>=300){
+            std::printf("Native pacing: updates=%u pairs=%u hold=%u cadence=%u cut=%u nogeo=%u head=%u fit=%u busyDrops=%llu misses=%llu upd>12ms=%u upd>16ms=%u updMax=%.2fms\n",
+                n,pair,hold,cad,cut,geo,head,fit,(unsigned long long)(r.busy_drops-drops0),(unsigned long long)(interpolation_budget.misses-miss0),
+                slow12,slow16,double(umax)*1000.0/double(SYSCLOCK_ARM11));
+            n=pair=hold=cad=cut=geo=head=fit=slow12=slow16=0;umax=0;drops0=r.busy_drops;miss0=interpolation_budget.misses;}
+     }}
     job.source_2d_ticks=prepared-start;job.scene=r.scene;job.frame=r.frames;
     if(r.frames%120==0&&native_diagnostics::verbose()){sm64ds_ds_census_report(r.frames);const auto& text=hooks::dialogue_statistics();
         std::printf("Native dialogue: starts=%llu characters=%llu lines=%llu scrollSteps=%llu frames=%llu failures=%llu gpuWindow=%u\n",
@@ -2348,6 +3012,14 @@ extern "C" int sm64ds_fresh_native_test_report(const char* directory,std::uint64
             dry_in_window=d[0]+d[2]+d[3]+d[11];
             std::fprintf(f,"\n== actualizaciones sin imagen (desde el informe anterior) ==\nactualizaciones=%llu\nsecas_por_retraso=%llu\nsecas_por_tope=%llu\nsaltadas_tarde=%llu\ndescartadas_render_ocupado=%llu\nsecas_por_render_ocupado=%llu\nmodelos_sin_producir=%llu\n",
                 (unsigned long long)d[10],(unsigned long long)d[0],(unsigned long long)d[1],(unsigned long long)d[2],(unsigned long long)d[3],(unsigned long long)d[11],(unsigned long long)d[9]);
+            {   // BUILD160: bounded waits for the render instead of a busy drop, and partial 2D bridges.
+                static std::uint64_t wlast[8]{};
+                const std::uint64_t wnow[8]={busy_wait.waits,busy_wait.hits,busy_wait.ticks,worker?worker->partial_composes:0,worker?worker->full_composes:0,worker?worker->partial_rows:0,new_wait.waits,new_wait.hits};
+                std::uint64_t wd[8];for(unsigned i=0;i<8;++i){wd[i]=wnow[i]-wlast[i];wlast[i]=wnow[i];}
+                std::fprintf(f,"esperas_render=%llu esperas_render_a_tiempo=%llu espera_render_ms=%.2f\npuentes_2d_parciales=%llu puentes_2d_completos=%llu filas_2d_parciales=%llu\nesperas_new=%llu esperas_new_a_tiempo=%llu\n",
+                    (unsigned long long)wd[0],(unsigned long long)wd[1],double(wd[2])*1000.0/double(SYSCLOCK_ARM11),
+                    (unsigned long long)wd[3],(unsigned long long)wd[4],(unsigned long long)wd[5],(unsigned long long)wd[6],(unsigned long long)wd[7]);
+            }
             {   // BUILD134: Lock FPS 60 / Unlocked. On a shared core the pair is
                 // only attempted when the measured update and both images fit.
                 static std::uint64_t ilast[5]{};const auto& b=interpolation_budget;

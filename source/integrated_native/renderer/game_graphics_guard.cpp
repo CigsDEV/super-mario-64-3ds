@@ -53,6 +53,11 @@ extern "C" void sm64ds_fresh_native_look_at(const void* at,const void* up,const 
     int32_t matrix[12];
     __real__ZN3G3i7LookAt_EPK7Vector3S2_S2_bP9Matrix4x3(at,up,eye,false,matrix);
     if(destination)std::memcpy(destination,matrix,sizeof(matrix));
-    if(install)sm64ds_fresh_native_view(matrix);
+    if(install){
+        sm64ds_fresh_native_view(matrix);
+        // BUILD168: NitroSDK order (camera position, up, target); the stereo
+        // screen plane follows the camera-to-target distance.
+        sm64ds_fresh_native_focus(static_cast<const int32_t*>(at),static_cast<const int32_t*>(eye));
+    }
 }
 #endif

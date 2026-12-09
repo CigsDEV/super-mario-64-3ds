@@ -451,8 +451,9 @@ void ppu_native_affine_clone(const Framebuffer& copy,const Framebuffer& source){
     const NativeAffineTarget* from=nullptr;
     for(const auto& t:native_affine_targets)if(t.buffer==&source&&t.valid)from=&t;
     if(!from){ppu_native_affine_forget(copy);return;}
-    static NativeAffineTarget snapshot_head;snapshot_head=*from; // the slot below may be evicted (48 KB: not on the stack)
+    // The slot allocator only mutates the slot it returns. When it evicts
+    // the source, the existing refusal below invalidates the destination.
     NativeAffineTarget& to=native_affine_target(copy);
     if(&to==from){to.valid=false;return;}
-    to=snapshot_head;to.buffer=&copy;to.age=++native_affine_clock;
+    to=*from;to.buffer=&copy;to.age=++native_affine_clock;
 }

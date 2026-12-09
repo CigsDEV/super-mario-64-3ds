@@ -9,9 +9,19 @@
 //  4. validate_quads with and without the UV domain.
 //  5. validate_prepared's shortcut: in a palette whose every state resolved,
 //     resolve_lighting can refuse a part only for its index.
+// BUILD164 (captured frames):
+//  6. NativeBatchPlan::append_part against append() with the Material and
+//     LightingInput copies prepare_batches built for every part: same
+//     results, same spans, same borrowed pointers.
+//  7. captured_lighting_bounds against resolve_lighting over every state of
+//     palettes LightingPalette::intern built (the game thread's palettes).
+//  8. validate_parts(captured) against the BUILD 133/134 modes over parts
+//     the capture can publish: the same error for every model.
 #include "native_batch.hpp"
 #include "lighting_palette.hpp"
 #include "native_quads.hpp"
+#include "captured_frame.hpp"
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -311,7 +321,204 @@ void palettes(){
     assert(resolved>5000&&refused>5000);
     std::printf("PASS resolved palettes: %u palettes, %u part indices: the index decides\n",resolved,probes);
 }
+// ------------------------------------------------- copy-free part appends
+float any_uv(){
+    switch(random_word()%16){
+    case 0:return 0.f;case 1:return -0.f;case 2:return std::numeric_limits<float>::quiet_NaN();
+    default:return float(int(random_word()%9)-4)/4.f;}
+}
+void part_appends(){
+    static NativeBatchPlan reference,cut;
+    int domain;const Mesh meshes[3]={{1,1,&domain},{2,2,&domain},{3,1,&domain}};
+    const Texture textures[3]={{},{7,3,&domain},{9,4,&domain}};
+    std::array<Matrix,24> matrix;std::array<LightSet,6> lights{};std::array<PreparedLighting,12> states{};
+    std::array<Material,6> material{};
+    unsigned frames=0,appends=0,spans=0,merged=0,unsupported=0;
+    for(unsigned frame=0;frame<4000;++frame){
+        for(unsigned i=0;i<matrix.size();++i){matrix[i]=identity();matrix[i].row[0][3]=float(i%8);matrix[i].row[2][1]=float(frame%5);}
+        for(unsigned i=0;i<lights.size();++i){lights[i]={};lights[i].known=15;lights[i].light[0].colour[0]=std::uint8_t(i%3);
+            lights[i].light[1].direction[2]=std::int16_t(i%2);lights[i].light[3].specular_reciprocal=std::int32_t(random_word()%3);}
+        for(unsigned i=0;i<states.size();++i){auto& s=states[i];s={};
+            s.material.mask=std::uint8_t(i%4==3?0:1u<<(i%3));s.material.diffuse=std::uint16_t(i%2?0x7fff:0x1234);
+            s.material.toon=i==11;s.material.use_shininess=i==10;s.material.specular=std::uint16_t(i==10?31:0);
+            s.lights=s.material.mask?std::uint16_t(i%lights.size()):no_lighting;
+            for(auto& v:s.normal)v=std::int32_t(random_word()%8==0?random_word():(random_word()%5)-2);}
+        for(unsigned i=0;i<material.size();++i){auto& m=material[i];m={};m.tint=0xffffff00u|(i%3);m.blend=i%2?Blend::alpha:Blend::opaque;
+            // Animated UVs: the same values, +0 against -0, now and then NaN.
+            for(auto& v:m.uv)v=random_word()%4?float(i%2):any_uv();
+            m.texture={std::uint64_t(random_word()%5+1),1,&domain}; // ignored by append_part
+            m.cull=i==3?Cull::none:Cull::back;}
+        material[5].uv_mode=random_word()%2?UvMode::fixed:UvMode::normal;
+        reference.reset();cut.reset();
+        std::uint32_t next[3]={0,0,0};
+        for(unsigned n=random_word()%400;n--;){
+            if(random_word()%24==0){reference.barrier();cut.barrier();continue;}
+            const unsigned mesh=random_word()%8?0:random_word()%3;
+            BatchRange range{meshes[mesh],next[mesh],(random_word()%4+1)*3,std::uint8_t(random_word()%8)};
+            if(random_word()%16==0)range.first+=3;
+            if(random_word()%2048==0)range.slot=8;
+            if(random_word()%2048==0)range.count=0;
+            const auto& m=material[random_word()%16?random_word()%3:random_word()%material.size()];
+            const auto texture=textures[random_word()%8?random_word()%2:2];
+            const auto* pose=&matrix[random_word()%matrix.size()];
+            const PreparedLighting* state=random_word()%3?&states[random_word()%states.size()]:nullptr;
+            // What prepare_batches built for append().
+            auto with_texture=m;with_texture.texture=texture;LightingInput input;
+            if(state)input={state->material.mask?lights.data()+state->lights:nullptr,state->normal,state->material};
+            unsigned a=~0u,b=~0u;
+            const auto ea=reference.append(range,with_texture,pose,state?&input:nullptr,a);
+            const auto eb=cut.append_part(range,m,texture,pose,state,lights.data(),b);
+            assert(ea==eb&&a==b);++appends;
+            if(ea==Error::none)next[mesh]=range.first+range.count;
+            else if(ea==Error::unsupported){++unsupported;if(random_word()&1){reference.barrier();cut.barrier();}}
+        }
+        const auto ea=reference.seal(),eb=cut.seal();assert(ea==eb);
+        if(ea!=Error::none){assert(!cut.ready()&&cut.spans()==0&&reference.spans()==0);continue;}
+        ++frames;assert(cut.spans()==reference.spans());
+        for(unsigned i=0;i<reference.spans();++i){const auto& a=*reference.span(i);const auto& b=*cut.span(i);++spans;
+            assert(a.mesh==b.mesh&&a.first==b.first&&a.count==b.count&&a.used==b.used&&a.lit==b.lit&&a.lighting==b.lighting&&a.lights==b.lights);
+            // Bit for bit, NaN and the sign of zero included.
+            assert(a.material.texture==b.material.texture&&!std::memcmp(a.material.uv.data(),b.material.uv.data(),sizeof(a.material.uv))&&
+                a.material.uv_mode==b.material.uv_mode&&a.material.tint==b.material.tint&&a.material.blend==b.material.blend&&
+                a.material.cull==b.material.cull&&a.material.fixed_uv==b.material.fixed_uv);
+            merged+=a.count>12u; // more than one append (each covers at most 12 indices)
+            for(unsigned slot=0;slot<8;++slot)if(a.used&(1u<<slot))assert(a.palette[slot]==b.palette[slot]&&a.basis[slot]==b.basis[slot]);
+        }
+    }
+    assert(frames>3000&&appends>500000&&spans>100000&&unsupported>10000&&merged>1000);
+    std::printf("PASS part appends: %u plans, %u appends, %u spans equal to append() with copied inputs\n",frames,appends,spans);
+}
+
+// ---------------------------------------------------- captured palettes
+LightSet random_lights(){
+    LightSet s{};s.known=random_word()%8?15:std::uint8_t(random_word()&15);s.table_known=random_word()%8!=0;s.toon_known=random_word()%8!=0;
+    for(auto& light:s.light){for(auto& d:light.direction)d=std::int16_t(int(random_word()%2048)-1024);
+        for(auto& c:light.colour)c=std::uint8_t(random_word()%32);
+        light.specular_reciprocal=random_word()%4?std::int32_t(random_word()%131073):random_word()%2?262144:-std::int32_t(random_word()%262145);}
+    for(auto& v:s.shininess)v=std::uint8_t(random_word());for(auto& v:s.toon)v=std::uint16_t(random_word()&0x7fff);
+    return s;
+}
+LightingInput random_input(const LightSet* sets,std::size_t count){
+    LightingInput input;auto& m=input.material;
+    m.mask=std::uint8_t(random_word()%4?(random_word()&1?1:random_word()&15):0);
+    m.diffuse=std::uint16_t(random_word()%4?0x7fff:random_word()&0x7fff);m.ambient=std::uint16_t(random_word()&0x7fff);
+    m.specular=std::uint16_t(random_word()%3?0:random_word()&0x7fff);m.use_shininess=random_word()%4==0;
+    m.toon=random_word()%12==0;m.grey=random_word()%16==0;
+    // What intern must refuse now and then: out-of-range values, missing sets.
+    if(random_word()%64==0)m.diffuse=0x8000;
+    if(random_word()%64==0)m.mask=16;
+    input.lights=m.mask||random_word()%4==0?&sets[random_word()%count]:nullptr;
+    if(random_word()%64==0)input.lights=nullptr;
+    for(auto& v:input.normal)v=std::int32_t(random_word()%4?int(random_word()%8192)-4096:int(random_word()));
+    return input;
+}
+bool resolve_all(const LightingPaletteView& view){
+    for(std::size_t i=0;i<view.state_count;++i){LightingInput input;if(resolve_lighting(view,std::uint16_t(i),input)!=Error::none)return false;}
+    return true;
+}
+void captured_palettes(){
+    static std::array<LightSet,LightingPalette::max_lights> owned_lights;static std::array<PreparedLighting,LightingPalette::max_states> owned_states;
+    std::array<LightSet,16> sets;
+    unsigned palettes=0,interned=0,refused_interns=0,index_faults=0,content_faults=0;
+    for(unsigned run=0;run<3000;++run){
+        for(auto& s:sets)s=random_lights();
+        LightingPalette palette(owned_lights.data(),owned_lights.size(),owned_states.data(),owned_states.size());
+        for(unsigned n=random_word()%300;n--;){std::uint16_t id;
+            if(palette.intern(random_input(sets.data(),sets.size()),id)==Error::none)++interned;else ++refused_interns;}
+        auto view=palette.view();++palettes;
+        // A palette the game thread built: the bounds decide as the full walk.
+        assert(resolve_all(view)&&captured_lighting_bounds(view)==Error::none);
+        if(!view.state_count)continue;
+        // A corrupted index: both refuse.
+        static std::array<PreparedLighting,LightingPalette::max_states> copy;
+        std::copy_n(view.state,view.state_count,copy.data());auto broken=view;broken.state=copy.data();
+        auto& s=copy[random_word()%view.state_count];
+        if(s.material.mask)s.lights=std::uint16_t(view.light_count+random_word()%4);else s.lights=std::uint16_t(random_word()%8);
+        assert(!resolve_all(broken)&&captured_lighting_bounds(broken)==Error::invalid_data);++index_faults;
+        // Corrupted contents are the trust boundary: only the full walk sees
+        // them; LightingCache::prepare (validate_lighting) refuses them at the draw.
+        std::copy_n(view.state,view.state_count,copy.data());
+        for(std::size_t i=0;i<view.state_count;++i)if(copy[i].material.mask){
+            copy[i].material.diffuse=0x8000;
+            LightingInput input;assert(resolve_lighting(broken,std::uint16_t(i),input)!=Error::none);
+            input={view.lights+copy[i].lights,copy[i].normal,copy[i].material};assert(validate_lighting(input)!=Error::none);
+            assert(captured_lighting_bounds(broken)==Error::none);++content_faults;break;}
+    }
+    assert(palettes==3000&&interned>100000&&refused_interns>5000&&index_faults>2500&&content_faults>2000);
+    LightingPaletteView none;assert(captured_lighting_bounds(none)==Error::none&&resolve_all(none));
+    std::printf("PASS captured palettes: %u interned palettes (%u states, %u refused by intern), %u index faults refused by both\n",
+        palettes,interned,refused_interns,index_faults);
+}
+
+// --------------------------------------------------------- captured parts
+struct FakeModel {
+    std::array<bool,64> empty_part{};std::array<unsigned,64> part_mesh{};std::array<bool,8> lit{};
+    std::array<Texture,16> image{};std::array<bool,16> alive_image{};bool alive_null=true;std::array<bool,8> uv_ok{};
+    unsigned lookups=0;
+    bool empty(unsigned i){return empty_part[i];}
+    unsigned mesh(unsigned i){return part_mesh[i];}
+    bool lit_mesh(unsigned m){++lookups;return lit[m];}
+    Texture image_at(unsigned i){return image[i];}
+    bool alive(Texture t){++lookups;if(!t)return alive_null;for(unsigned i=0;i<image.size();++i)if(image[i]==t)return alive_image[i];return false;}
+    bool fixed_uv(unsigned m,const FixedUv&){return uv_ok[m];}
+    bool normal_uv(unsigned m,const NormalUv&){return uv_ok[m];}
+};
+struct FakeResources {FakeModel& m;
+    bool empty(unsigned i){return m.empty(i);}unsigned mesh(unsigned i){return m.mesh(i);}bool lit_mesh(unsigned k){return m.lit_mesh(k);}
+    Texture image(unsigned i){return m.image_at(i);}bool alive(Texture t){return m.alive(t);}
+    bool fixed_uv(unsigned k,const FixedUv& uv){return m.fixed_uv(k,uv);}bool normal_uv(unsigned k,const NormalUv& uv){return m.normal_uv(k,uv);}
+};
+void captured_parts(){
+    static std::array<LightSet,LightingPalette::max_lights> owned_lights;static std::array<PreparedLighting,LightingPalette::max_states> owned_states;
+    std::array<LightSet,8> sets;std::array<PreparedPart,64> parts;int domain;
+    unsigned models=0,refused=0,trusted=0,full_lookups=0,captured_lookups=0;
+    for(unsigned run=0;run<60000;++run){
+        for(auto& s:sets)s=random_lights();
+        LightingPalette palette(owned_lights.data(),owned_lights.size(),owned_states.data(),owned_states.size());
+        for(unsigned n=random_word()%40;n--;){std::uint16_t id;palette.intern(random_input(sets.data(),sets.size()),id);}
+        const auto view=palette.view();
+        assert(resolve_all(view)); // as draw_frame (BUILD134) or captured_lighting_bounds (BUILD164) found it
+        FakeModel model;const unsigned count=random_word()%64+1,images=random_word()%16;
+        const unsigned meshes=random_word()%8+1;
+        for(unsigned i=0;i<model.image.size();++i){model.image[i]=random_word()%24?Texture{std::uint64_t(i+1),std::uint16_t(i),&domain}:Texture{};
+            model.alive_image[i]=random_word()%256!=0;}
+        model.alive_null=random_word()%512!=0;
+        for(unsigned m=0;m<8;++m){model.lit[m]=random_word()%64!=0;model.uv_ok[m]=random_word()%16!=0;}
+        unsigned mesh=0;
+        for(unsigned i=0;i<count;++i){
+            model.empty_part[i]=random_word()%32==0;if(random_word()%6==0)mesh=random_word()%meshes;model.part_mesh[i]=mesh;
+            auto& p=parts[i];p={};p.visible=random_word()%8!=0;p.object_to_clip=identity();p.object_to_clip.row[1][3]=float(i);
+            p.material.uv_mode=random_word()%16?UvMode::affine:random_word()%2?UvMode::fixed:UvMode::normal;
+            for(auto& v:p.material.uv)v=float(int(random_word()%9)-4)/4.f;
+            p.material.blend=random_word()%4?Blend::opaque:Blend::alpha;
+            const unsigned bound=images+(random_word()%64==0); // now and then one past the bank
+            p.image=random_word()%4&&bound?random_word()%bound:ModelBank::no_texture;
+            p.lighting=random_word()%3&&view.state_count?std::uint16_t(random_word()%(view.state_count+(random_word()%128==0))):no_lighting;
+            // What the capture never publishes but the index/finite/resource
+            // checks must still refuse.
+            if(random_word()%512==0)p.object_to_clip.row[0][0]=std::numeric_limits<float>::infinity();
+            if(random_word()%1024==0)p.material.texture={1,1,&domain};
+        }
+        FakeResources r{model};
+        model.lookups=0;const auto full=validate_parts(parts.data(),count,count,images,view,PartCheck::full,r);full_lookups+=model.lookups;
+        const auto resolved=validate_parts(parts.data(),count,count,images,view,PartCheck::resolved,r);
+        model.lookups=0;const auto captured=validate_parts(parts.data(),count,count,images,view,PartCheck::captured,r);captured_lookups+=model.lookups;
+        assert(full==resolved&&resolved==captured);++models;refused+=full!=Error::none;
+        assert(validate_parts(parts.data(),count+1,count,images,view,PartCheck::captured,r)==Error::invalid_data);
+        // The trust boundary: a material the capture would have refused.
+        if(full==Error::none){
+            for(unsigned i=0;i<count;++i)if(parts[i].visible&&!model.empty_part[i]&&parts[i].material.uv_mode==UvMode::affine){
+                const auto saved=parts[i].material;parts[i].material.blend=Blend(7);
+                assert(validate_parts(parts.data(),count,count,images,view,PartCheck::full,r)==Error::invalid_data);
+                assert(validate_parts(parts.data(),count,count,images,view,PartCheck::captured,r)==Error::none);
+                parts[i].material=saved;++trusted;break;}
+        }
+    }
+    assert(models==60000&&refused>10000&&models-refused>10000&&trusted>5000&&captured_lookups<full_lookups);
+    std::printf("PASS captured parts: %u models (%u refused) with the full checks' errors; resource lookups %u -> %u\n",
+        models,refused,full_lookups,captured_lookups);
+}
 }
 int main(){
-    lighting();batches();streams();palettes();
+    lighting();batches();streams();palettes();part_appends();captured_palettes();captured_parts();
 }

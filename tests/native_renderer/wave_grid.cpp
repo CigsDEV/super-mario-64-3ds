@@ -1,4 +1,5 @@
 #include "game_wave_grid.hpp"
+#include "painting_reflection.hpp"
 #include <array>
 #include <cassert>
 #include <cstring>
@@ -42,7 +43,41 @@ std::vector<NormalVertex> reference(const game::WaveGrid& g){
 std::uint32_t state=0x12345678u;
 std::uint32_t next(){state^=state<<13;state^=state>>17;state^=state<<5;return state;}
 }
+static void check_painting_strips() {
+    for (unsigned side=2; side<=game::max_painting_rows; ++side) {
+        std::vector<Vertex> quads((side-1)*(side-1)*4);
+        std::vector<unsigned> reads(side*side);
+        game::painting_strip_quads(side, [&](unsigned x,unsigned y) {
+            Vertex v{}; v.x=float(y*side+x); ++reads[y*side+x]; return v;
+        }, quads.data());
+        for (auto n : reads) assert(n==1);
+        unsigned at=0;
+        for (unsigned x=0; x+1<side; ++x) {
+            std::vector<unsigned> strip;
+            for (unsigned y=0; y<side; ++y) {
+                strip.push_back(y*side+x);
+                strip.push_back(y*side+x+1);
+            }
+            for (unsigned t=0; t+2<strip.size(); ++t) {
+                const unsigned pica[2][3]={{0,1,2},{0,2,3}};
+                const unsigned ds[3]={strip[t+(t&1)],strip[t+1-(t&1)],strip[t+2]};
+                bool match=false;
+                for (unsigned rotate=0; rotate<3; ++rotate) {
+                    bool same=true;
+                    for (unsigned v=0; v<3; ++v)
+                        same &= quads[at+pica[t&1][v]].x==float(ds[(v+rotate)%3]);
+                    match |= same;
+                }
+                assert(match);
+                if(t&1) at+=4;
+            }
+        }
+        assert(at==quads.size());
+    }
+}
+
 int main(){
+    check_painting_strips();
     // Two rows reverse strip traversal and diagonal. Each row uses a half
     // texel-step stagger on its opposite side, including shared vertices.
     std::int32_t p[9][3]{};std::int16_t n[9][3]{};

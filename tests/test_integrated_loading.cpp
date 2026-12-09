@@ -255,7 +255,7 @@ LocaleProof locale_tests(const loading_screen::Artwork* artwork){
             check_wrapped(title,state.headline,256,2);paint_bottom(target,state);++proof.states;}
         state.stage(Stage::Audio);check(state.percent==97,"localized audio progress remains 97");check_wrapped(title,state.headline,256,2);paint_bottom(target,state);++proof.states;
         state.stage(Stage::Ready);check(state.percent==100,"localized ready progress remains 100");check_wrapped(title,state.headline,256,2);paint_bottom(target,state);++proof.states;
-        for(unsigned i=0;i<8;++i){const auto error=static_cast<Error>(i);
+        for(unsigned i=0;i<error_count;++i){const auto error=static_cast<Error>(i);
             check_utf8_coverage(body,error_title(language,error),proof);check_utf8_coverage(body,error_help(language,error),proof);
             state.error(error);check(!std::strcmp(state.headline,error_title(language,error)),"error title follows console language");
             check(!std::strcmp(state.detail,error_help(language,error)),"error help follows console language");

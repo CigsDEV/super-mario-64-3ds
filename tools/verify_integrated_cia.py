@@ -236,9 +236,11 @@ def profile(ex, title_id=TITLE_ID):
                 kernel_descriptors=[f'{word:08x}' for word in descriptors])
 
 
-def cia_parts(data, *, native_test=False, public_beta=False):
+def cia_parts(data, *, native_test=False, public_beta=False, expected_title_id=None):
     require(not (native_test and public_beta), 'Select one packaging profile')
     title_id = NATIVE_TEST_TITLE_ID if native_test or public_beta else TITLE_ID
+    if expected_title_id is not None:
+        title_id = expected_title_id
     require(len(data) >= 0x2020, 'Truncated CIA header')
     head, kind, version, cert_n, ticket_n, tmd_n, meta_n, content_n = struct.unpack_from('<IHHIIIIQ', data)
     require((head, kind, version) == (0x2020, 0, 0), 'Unexpected CIA header')
@@ -312,15 +314,18 @@ def cia_parts(data, *, native_test=False, public_beta=False):
                            title_version=struct.unpack_from('>H', tmd, 0x1dc)[0])
 
 
-def verify(cia, elf, expected_elf_sha256=None, *, native_test=False, public_beta=False):
+def verify(cia, elf, expected_elf_sha256=None, *, native_test=False, public_beta=False, expected_title_id=None):
     raw, raw_elf = Path(cia).read_bytes(), Path(elf).read_bytes()
     elf_sha = sha(raw_elf)
     if expected_elf_sha256 is not None:
         require(re.fullmatch('[0-9a-fA-F]{64}', expected_elf_sha256) is not None,
                 'Expected ELF SHA-256 must have 64 hexadecimal characters')
         require(elf_sha == expected_elf_sha256.lower(), 'ELF differs from frozen expected hash')
-    ex, files, content = cia_parts(raw, native_test=native_test, public_beta=public_beta)
+    ex, files, content = cia_parts(raw, native_test=native_test, public_beta=public_beta,
+                                   expected_title_id=expected_title_id)
     title_id = NATIVE_TEST_TITLE_ID if native_test or public_beta else TITLE_ID
+    if expected_title_id is not None:
+        title_id = expected_title_id
     return dict(status='integrated_cia_structurally_verified_exact_ELF',
                 cia=str(Path(cia).resolve()), bytes=len(raw), sha256=sha(raw),
                 elf=str(Path(elf).resolve()), ELF_sha256=elf_sha,
@@ -343,14 +348,18 @@ def main():
     parser.add_argument('elf', type=Path)
     parser.add_argument('--expected-elf-sha256')
     policy = parser.add_mutually_exclusive_group()
-    policy.add_argument('--public-beta', action='store_true',
-                        help='Verify native-renderer title F5365 with external SD data and no RomFS')
+    policy.add_argument('--public-beta', '--code-only', action='store_true',
+                        help='Verify native-renderer title F5365 with no RomFS: game data and native banks '
+                             'come from sdmc:/3ds/sm64ds/data.sm64ds (numbered builds from BUILD162)')
     policy.add_argument('--native-test', action='store_true',
-                        help='Verify native-renderer test title F5365 with RomFS; retains the same Old/New memory and access policy')
+                        help='Verify native-renderer test title F5365 with RomFS (numbered builds up to BUILD161)')
+    parser.add_argument('--title-id', type=lambda value: int(value, 16),
+                        help='Expected title ID in hex, e.g. 000400000F7E5200 for a Forge build')
     parser.add_argument('--report', type=Path, help='New report path; existing files are never replaced')
     args = parser.parse_args()
     try:
-        result = verify(args.cia, args.elf, args.expected_elf_sha256, native_test=args.native_test, public_beta=args.public_beta)
+        result = verify(args.cia, args.elf, args.expected_elf_sha256, native_test=args.native_test,
+                        public_beta=args.public_beta, expected_title_id=args.title_id)
         output = json.dumps(result, indent=2) + '\n'
         if args.report:
             with args.report.open('x') as stream:

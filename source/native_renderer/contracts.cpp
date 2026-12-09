@@ -34,11 +34,23 @@ bool finite(const Matrix& m) noexcept {
     }
     return true;
 }
+bool UvDomain::accepts_axis(unsigned axis,unsigned dimension) const noexcept {
+    const unsigned scale=dimension*16;
+    return fractional_bits[axis]<=14 && (1u<<fractional_bits[axis])<=scale &&
+        low[axis]*float(scale)>=-32768 && high[axis]*float(scale)<=32767;
+}
 bool UvDomain::accepts(unsigned width,unsigned height) const noexcept {
-    if(!texture_dimensions(width,height)||fractional_bits[0]>14||fractional_bits[1]>14 ||
-       (1u<<fractional_bits[0])>width*16 || (1u<<fractional_bits[1])>height*16)return false;
-    return low[0]*float(width*16)>=-32768 && high[0]*float(width*16)<=32767 &&
-        low[1]*float(height*16)>=-32768 && high[1]*float(height*16)<=32767;
+    return texture_dimensions(width,height) && accepts_axis(0,width) && accepts_axis(1,height);
+}
+std::uint64_t UvDomain::accepted_sizes() const noexcept {
+    unsigned heights=0;
+    for(unsigned i=0;i<8;++i)
+        if(accepts_axis(1,8u<<i))heights|=1u<<i;
+    if(!heights)return 0;
+    std::uint64_t pairs=0;
+    for(unsigned i=0;i<8;++i)
+        if(accepts_axis(0,8u<<i))pairs|=std::uint64_t(heights)<<(8*i);
+    return pairs;
 }
 Error validate(const MeshView& mesh,UvDomain* domain) noexcept {
     if (!mesh.vertices || !mesh.indices || !mesh.vertex_count ||

@@ -30,6 +30,7 @@ inline bool dump_progress_full=true; // subtitle of the current capture
 // so a long dump (90 MB of RAM can take a minute on the SD) is not reported;
 // one that stops progressing still is, 60 s after its last step.
 extern "C" void sm64ds_watchdog_report_progress() __attribute__((weak));
+extern "C" void sm64ds_bottom_lcd_overwritten(void); // BUILD183: screen_compositor.cpp (every 3DS link)
 namespace native_diagnostics {
 inline void dump_progress(unsigned percent,bool force=false,bool failed=false){
     if(sm64ds_watchdog_report_progress)sm64ds_watchdog_report_progress();
@@ -45,6 +46,7 @@ inline void dump_progress(unsigned percent,bool force=false,bool failed=false){
     }
     native_lower::dump(surface,percent,failed,dump_progress_full,dump_progress_quick);
     GSPGPU_FlushDataCache(pixels,size_t(w)*h*surface.stride());
+    sm64ds_bottom_lcd_overwritten();
     gfxScreenSwapBuffers(GFX_BOTTOM,false);
 }
 }

@@ -11,10 +11,11 @@ from pathlib import Path
 import struct
 import tempfile
 import zlib
-from .audit_models import ROOT, SourceError, span, u32
+from .audit_models import SourceError, private_output, release_cook, span, u32, verify_evidence
 from .backgrounds import prepare_variants, palette_variants
 from .nitro2d import characters, palette, tilemap
 from .source_members import menu_member
+from .ndsrom import NintendoDSRom
 
 
 def sub_palettes(base, replacements, override):
@@ -31,10 +32,7 @@ def sub_palettes(base, replacements, override):
 def prepare_all(rom, profile):
     if profile['version'] != 1 or profile['first_bank'] != 5200:
         raise SourceError('Menu backdrop profile version/namespace')
-    for proof in profile['evidence']:
-        path = ROOT / 'third_party/sm64ds-3ds/sm64ds-decomp' / proof['source']
-        if hashlib.sha256(path.read_bytes()).hexdigest() != proof['sha256']:
-            raise SourceError('Original backdrop source changed: ' + proof['source'])
+    verify_evidence(profile['evidence'], 'Original backdrop source changed')
     ov = rom.loadArm9Overlays([7])[7]
     resources = {}
     for name, table, indices in [('characters', 0x020d7e28, (0, 3)), ('palettes', 0x020d7e38, range(6)), ('maps', 0x020d7ec8, range(1, 5))]:
@@ -108,18 +106,21 @@ def repeating_gradient(preview):
     return True
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rom', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--profile', type=Path, default=Path(__file__).with_name('menu_backdrop_profile.json'))
-    args = parser.parse_args()
+    parser.add_argument('--release-cook', action='store_true',
+                        help='End-user converter cook: no source-evidence checks or build/ restriction')
+    args = parser.parse_args(argv)
+    if args.release_cook:
+        release_cook()
     profile = json.loads(args.profile.read_text());raw = args.rom.read_bytes()
     if hashlib.sha1(raw).hexdigest() != profile['rom_sha1']:parser.error('Expected reviewed supported ROM')
     output = args.output.resolve()
-    if not output.is_relative_to((ROOT / 'build').resolve()) or output.exists():parser.error('Use a new private build/ directory')
-    import ndspy.rom
-    banks = prepare_all(ndspy.rom.NintendoDSRom(raw), profile)
+    if not private_output(output, args.release_cook) or output.exists():parser.error('Use a new private build/ directory')
+    banks = prepare_all(NintendoDSRom(raw), profile)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.menu-backdrops-', dir=output.parent) as temporary:
         staging = Path(temporary) / 'catalog';staging.mkdir()

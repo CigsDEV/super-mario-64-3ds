@@ -12,13 +12,17 @@ from pathlib import Path
 import struct
 
 try:
-    from .cook_model import ROOT, cook, NeedsNativeFeature, SourceError
+    from .cook_model import cook, NeedsNativeFeature, SourceError
+    from .audit_models import private_output, release_cook
     from .animation_profiles import load as load_profiles,DEFAULT
     from .sprite_profiles import load as load_sprites,DEFAULT as SPRITES
+    from .ndsrom import NintendoDSRom,decompress_lz10
 except ImportError:
-    from cook_model import ROOT, cook, NeedsNativeFeature, SourceError
+    from cook_model import cook, NeedsNativeFeature, SourceError
+    from audit_models import private_output, release_cook
     from animation_profiles import load as load_profiles,DEFAULT
     from sprite_profiles import load as load_sprites,DEFAULT as SPRITES
+    from ndsrom import NintendoDSRom,decompress_lz10
 
 
 def fl(value):
@@ -58,7 +62,7 @@ def definition(file_id,report):
     return rows,entry
 
 
-def main():
+def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rom',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
@@ -66,13 +70,14 @@ def main():
     parser.add_argument('--sprite-profiles',type=Path,default=SPRITES)
     parser.add_argument('--archives',type=Path,help='archives.tsv (id, hex, archive, path); adds NARC member BMDs with ids >= 0x8000')
     parser.add_argument('--archive-root',type=Path,help='Directory holding the extracted archive paths from archives.tsv')
-    args=parser.parse_args()
-    if not args.output.resolve().is_relative_to((ROOT/'build').resolve()):parser.error('Private catalog stays under ignored build/')
+    parser.add_argument('--release-cook',action='store_true',help='End-user converter cook: no source-evidence checks or build/ restriction')
+    args=parser.parse_args(argv)
+    if args.release_cook:release_cook()
+    if not private_output(args.output,args.release_cook):parser.error('Private catalog stays under ignored build/')
     if args.output.exists():parser.error('Use a new output directory to retain earlier evidence')
-    import ndspy.rom,ndspy.lz10
     source=args.rom.read_bytes();rom_sha=hashlib.sha1(source).hexdigest()
     if rom_sha!='1367529f2cb23e76ef295cb1727333ae8f0a6cd7':parser.error('Expected supported EU revision 0')
-    rom=ndspy.rom.NintendoDSRom(source);rows=[];entries=[];records=[];refused=[];source_models=[]
+    rom=NintendoDSRom(source);rows=[];entries=[];records=[];refused=[];source_models=[]
     try:
         profiles=load_profiles(rom,args.animation_profiles)
         sprites=load_sprites(rom,args.sprite_profiles)
@@ -93,7 +98,7 @@ def main():
             if packed.startswith(b'LZ77'):
                 if len(packed)<8 or packed[4]!=0x10 or not 0<int.from_bytes(packed[5:8],'little')<=16*1024*1024:
                     raise SourceError('Compressed model bound')
-                data=ndspy.lz10.decompress(packed[4:])
+                data=decompress_lz10(packed[4:])
             else:data=packed
             profile=profiles.get(name,{})
             sprite=sprites.get(name,{})

@@ -28,6 +28,38 @@ class SourceError(ValueError):
     pass
 
 
+# Pinned original-source checkout the reviewed profiles cite as evidence.
+DECOMP = ROOT / 'third_party/sm64ds-3ds/sm64ds-decomp'
+RELEASE_COOK = False
+
+
+def release_cook():
+    """Release (end-user converter) cook: skip developer source-evidence checks.
+
+    The profiles' evidence rows pin the decomp sources a reviewer read; they are
+    not cook inputs. A release cook is instead accepted only by the caller's
+    final bank-set sha256 + count check (bank_cook.BANK_SET_SHA256).
+    """
+    global RELEASE_COOK
+    RELEASE_COOK = True
+
+
+def verify_evidence(rows, message, root=None):
+    """Hash-check reviewed source files (developer cooks only)."""
+    if RELEASE_COOK:
+        return
+    vendor = Path(root or DECOMP).resolve()
+    for row in rows:
+        source = (vendor / row['source']).resolve()
+        if not source.is_relative_to(vendor) or hashlib.sha256(source.read_bytes()).hexdigest() != row['sha256']:
+            raise SourceError(f'{message}: {row["source"]}')
+
+
+def private_output(path, release):
+    """Developer cooks keep private outputs below the ignored build/; release cooks write anywhere."""
+    return release or Path(path).resolve().is_relative_to((ROOT / 'build').resolve())
+
+
 def span(data, offset, count, stride=1):
     if offset < 0 or count < 0 or stride <= 0 or offset > len(data) or count > (len(data)-offset)//stride:
         raise SourceError(f'Out-of-file range offset={offset} count={count} stride={stride}')
@@ -125,12 +157,14 @@ def main():
     args = parser.parse_args()
     if not args.output.resolve().is_relative_to((ROOT/'build').resolve()):
         parser.error('Private source evidence must remain under the ignored build/ directory')
-    import ndspy.rom
-    import ndspy.lz10
+    try:
+        from .ndsrom import NintendoDSRom, decompress_lz10
+    except ImportError:
+        from ndsrom import NintendoDSRom, decompress_lz10
     source = args.rom.read_bytes()
     if hashlib.sha1(source).hexdigest() != '1367529f2cb23e76ef295cb1727333ae8f0a6cd7':
         parser.error('Expected the supported EU revision 0 ROM')
-    rom = ndspy.rom.NintendoDSRom(source)
+    rom = NintendoDSRom(source)
     records, failures = [], []
     for file_id, packed in enumerate(rom.files):
         name = rom.filenames.filenameOf(file_id)
@@ -140,7 +174,7 @@ def main():
             if packed.startswith(b'LZ77'):
                 if len(packed) < 8 or packed[4] != 0x10 or int.from_bytes(packed[5:8],'little') > 16*1024*1024:
                     raise SourceError('Unsupported or oversized compressed model')
-                data = ndspy.lz10.decompress(packed[4:])
+                data = decompress_lz10(packed[4:])
             else:
                 data = packed
             records.append(dict(file_id=file_id,packed_bytes=len(packed),**audit_bmd(data,name)))

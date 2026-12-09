@@ -6,17 +6,19 @@ from pathlib import Path
 import struct
 import zlib
 try:
-    from .audit_models import ROOT,SourceError,span
+    from .audit_models import SourceError,private_output,release_cook,span,verify_evidence
     from .source_members import menu_member
     from .bank import Image
     from .image_bank import Entry,build
     from .particles import catalog_header
+    from .ndsrom import NintendoDSRom
 except ImportError:
-    from audit_models import ROOT,SourceError,span
+    from audit_models import SourceError,private_output,release_cook,span,verify_evidence
     from source_members import menu_member
     from bank import Image
     from image_bank import Entry,build
     from particles import catalog_header
+    from ndsrom import NintendoDSRom
 
 
 def prepare_mask(characters):
@@ -76,18 +78,18 @@ def prepare(rom,profile):
     return native,report,mask
 
 
-def main():
+def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--rom',type=Path,required=True);parser.add_argument('--output',type=Path,required=True)
-    parser.add_argument('--profile',type=Path,default=Path(__file__).with_name('font_profile.json'));args=parser.parse_args()
+    parser.add_argument('--profile',type=Path,default=Path(__file__).with_name('font_profile.json'));parser.add_argument('--release-cook',action='store_true',help='End-user converter cook: no source-evidence checks or build/ restriction')
+    args=parser.parse_args(argv)
+    if args.release_cook:release_cook()
     out=args.output.resolve()
-    if not out.is_relative_to(ROOT/'build') or out.exists():parser.error('Use a new private build/ directory')
+    if not private_output(out,args.release_cook) or out.exists():parser.error('Use a new private build/ directory')
     profile=json.loads(args.profile.read_text());raw=args.rom.read_bytes()
     if hashlib.sha1(raw).hexdigest()!=profile['rom_sha1']:parser.error('Expected reviewed original ROM')
-    for evidence in profile['evidence']:
-        if hashlib.sha256((ROOT/'third_party/sm64ds-3ds/sm64ds-decomp'/evidence['source']).read_bytes()).hexdigest()!=evidence['sha256']:
-            parser.error('Original source evidence differs')
-    import ndspy.rom
-    native,report,mask=prepare(ndspy.rom.NintendoDSRom(raw),profile)
+    try:verify_evidence(profile['evidence'],'Original source evidence differs')
+    except SourceError as error:parser.error(str(error))
+    native,report,mask=prepare(NintendoDSRom(raw),profile)
     report['profile_sha256']=hashlib.sha256(args.profile.read_bytes()).hexdigest()
     out.mkdir(parents=True);(out/f'{profile["bank_id"]:05d}.nim').write_bytes(native)
     (out/'native_image_catalog.hpp').write_text(catalog_header([report]))

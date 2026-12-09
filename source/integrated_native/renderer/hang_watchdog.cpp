@@ -4,6 +4,7 @@
 #include "build_version.hpp"
 #include "../audio_diagnostics.hpp"
 #include <3ds.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -267,33 +268,47 @@ extern "C" void sm64ds_watchdog_menu_state(int state){
 extern "C" unsigned sm64ds_watchdog_hangs(){return g.hangs.load();}
 
 // ---- Bounded GPU waits (link option --wrap=gxCmdQueueWait) ----
-// libctru's gxCmdQueueWait(-1) loops on gspWaitForAnyEvent until the GX queue
-// stops running; a GX command that never completes on hardware would block
-// the render worker, our HOME/sleep hook and citro3d's own one for ever.
-// An infinite wait is now 100 ms slices for at most kGpuLimitMs (a frame's
-// GX work takes milliseconds, so a healthy GPU returns in the first slice and
-// nothing changes in normal play). When the limit passes the GPU is declared
-// hung for the rest of the boot: the wait reports false and the backend stops
-// issuing GX work (sm64ds_gpu_unusable), because citro3d ignores that result
-// in most callers and would otherwise queue into a running queue or free
-// targets the GPU still writes. The picture stays frozen, the game, HOME and
-// the watchdog report keep working. No exemption while paused: citro3d's own
-// HOME hook runs after ours and must stay bounded too.
+// libctru checks a positive timeout between GSP events. If events stop,
+// even that wait can hang. Poll the SDK and sleep independently of GSP.
+// A permanently stalled queue stays owned by the GPU for the rest of the boot.
 extern "C" bool __real_gxCmdQueueWait(gxCmdQueue_s* queue,s64 timeout);
-// The bound counts 100 ms slices WITHOUT queue progress, not wall time: a
-// process paused by the Rosalina menu or a debugger stretches one slice but
-// is not a hung GPU (review of BUILD 137).
 extern "C" bool __wrap_gxCmdQueueWait(gxCmdQueue_s* queue,s64 timeout){
-    if(timeout>=0||g.gpu_hung.load(std::memory_order_relaxed))return __real_gxCmdQueueWait(queue,timeout>=0?timeout:0);
-    constexpr unsigned kStalledSlices=20; // 2 s of a GPU that completes nothing
-    const auto slice=s64(SYSCLOCK_ARM11/10);const auto start=now();
-    unsigned stalled=0;std::uint32_t last=queue?(std::uint32_t(queue->curEntry)<<16|queue->lastEntry):0;
-    for(;;){
-        if(__real_gxCmdQueueWait(queue,slice))return true;
-        const std::uint32_t mark=queue?(std::uint32_t(queue->curEntry)<<16|queue->lastEntry):0;
-        if(mark!=last){last=mark;stalled=0;continue;}
-        if(++stalled>=kStalledSlices){g.gpu_hung.store(true);sm64ds_watchdog_gpu_stall(std::uint32_t(ms_since(start,now())));return false;}
+    if(__real_gxCmdQueueWait(queue,0))return true;
+    if(!timeout||g.gpu_hung.load(std::memory_order_relaxed))return false;
+    constexpr s64 poll_ns=250000;
+    constexpr std::uint64_t poll_ticks=std::uint64_t(SYSCLOCK_ARM11)*poll_ns/1000000000;
+    constexpr std::uint64_t stall_ticks=std::uint64_t(SYSCLOCK_ARM11)*2;
+    // An individual scheduling gap can include a debugger or Rosalina pause.
+    constexpr std::uint64_t max_gap_ticks=SYSCLOCK_ARM11/10;
+    const auto completed=[&](){return queue?__atomic_load_n(&queue->lastEntry,__ATOMIC_RELAXED):0u;};
+    const auto start=now();
+    auto checked=start;
+    auto last_completed=completed();
+    std::uint64_t stalled=0;
+    while(!g.gpu_hung.load(std::memory_order_relaxed)){
+        s64 sleep_ns=poll_ns;
+        if(timeout>0){ // The installed SDK measures this argument in ticks.
+            const auto elapsed=checked-start;
+            if(elapsed>=std::uint64_t(timeout))return false;
+            const auto left=std::uint64_t(timeout)-elapsed;
+            if(left<poll_ticks)sleep_ns=s64((left*1000000000+SYSCLOCK_ARM11-1)/SYSCLOCK_ARM11);
+        }
+        svcSleepThread(sleep_ns);
+        if(__real_gxCmdQueueWait(queue,0))return true;
+        const auto tick=now();
+        if(timeout<0){
+            const auto count=completed();
+            stalled=count!=last_completed?0:stalled+std::min(tick-checked,max_gap_ticks);
+            last_completed=count;
+            if(stalled>=stall_ticks){
+                if(!g.gpu_hung.exchange(true,std::memory_order_relaxed))
+                    sm64ds_watchdog_gpu_stall(std::uint32_t(ms_since(start,tick)));
+                return false;
+            }
+        }
+        checked=tick;
     }
+    return false;
 }
 extern "C" int sm64ds_gpu_hung(void){return g.gpu_hung.load(std::memory_order_relaxed);}
 extern "C" int sm64ds_gpu_unusable(void){return g.gpu_hung.load(std::memory_order_relaxed)||g.gpu_blocked.load(std::memory_order_relaxed);}

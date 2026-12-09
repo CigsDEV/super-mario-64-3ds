@@ -20,6 +20,7 @@ void sm64ds_fresh_native_scene_changed(void);
 void sm64ds_fresh_native_projection(const int32_t* matrix16);
 void sm64ds_fresh_native_view(const int32_t* affine12);
 void sm64ds_fresh_native_look_at(const void* at,const void* up,const void* eye,int install,void* output);
+void sm64ds_fresh_native_focus(const int32_t* camera3,const int32_t* target3);
 void sm64ds_fresh_native_legacy_words(uint32_t count);
 void sm64ds_fresh_native_legacy_write(uint32_t count,uint32_t kind,uintptr_t caller,uint32_t address);
 void sm64ds_fresh_native_writer_probe(uint32_t kind,uintptr_t caller,uint32_t address,uint32_t width);

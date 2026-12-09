@@ -83,6 +83,7 @@ preparer does this for a fresh checkout).
 | `compare_gpu_state.py` | GPU register and uniform state per draw of two command-list dumps. |
 | `patch_native_test_entry.py` | Add the native-test CIA entry (own title, save and log) to a fresh checkout. |
 | `compose_native_headers.py` | Compose the seven catalog headers from cooked catalog folders. |
+| `build_numbered_gameplay.py manual\|forge --build N` | Numbered Manual / Forge-Tour CIAs. Up to BUILD 161 sealed (RomFS bank set); from BUILD 162 code-only: no RomFS, data and native banks from `sdmc:/3ds/sm64ds/data.sm64ds` (SM64DSP2, banks at `s64:/native`) for both. |
 
 Test-mode reports, SD switch files and report fields are described in
 [docs/TEST_MODE.md](../../../docs/TEST_MODE.md).
