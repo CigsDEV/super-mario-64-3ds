@@ -69,7 +69,7 @@ and the [automatic test mode](docs/TEST_MODE.md) used to measure it.
 Use your own European Super Mario 64 DS dump (**ASMP, revision 0**).
 
 1. Open [Forge 3DS Converter](https://github.com/EstebanPdN/forge-3ds-converter/releases/latest)
-   (1.5.0 or later), pick **Super Mario 64 DS** and your `.nds` file. It writes `data.sm64ds`.
+   (1.6 or later), pick **Super Mario 64 DS** and your `.nds` file. It writes `data.sm64ds`.
 2. Copy `data.sm64ds` to `SD:/3ds/sm64ds/`.
 3. Download the CIA from the [latest release](https://github.com/EstebanPdN/super-mario-64-3ds/releases/latest) and install it with FBI,
    or install the game from Forge Store.
