@@ -7,6 +7,12 @@ front of Peach's Castle on the upper screen and the castle grounds map on the
 touch screen. Both were taken in Azahar (New 3DS model), not on a console. The
 background is the v1.0 file-select castle, blurred and lightened, and the logo
 is the `Frontal.png` render under `assets/banners/super-mario-64-3ds/`.
+The Nintendo 3DS wordmark sits under it, laid out like the shared
+`BANNER_TEMPLATE.png` (Esteban’s Forge templates).
+
+`social-preview.png` (1280×640) is the GitHub social preview, cut from the
+same hero with its corners filled. Upload it under the repository's
+Settings → Social preview; GitHub has no API for it.
 
 `build-24-pause.png` remains an unchanged 400×480 native display capture from the
 local BUILD 24 Azahar New-model session. It shows Bob-omb Battlefield and
@@ -16,9 +22,7 @@ The pixels have not been repainted or upscaled. The original game artwork
 belongs to Nintendo; interface adaptation is part of this project.
 
 `badges/` contains project-authored SVGs for fixed facts: development state,
-target platforms, the current local candidate and component-specific license
-scope. These badges do not claim CI success or a public release. Update the
-build badge when the README's current candidate changes. Badges use the same
+target platforms and component-specific license scope. These badges do not claim CI success. Badges use the same
 22 px height, 11 px type, neutral label panel and rounded outline as the
 maintainer's other port repositories. Their combined width stays compact.
 

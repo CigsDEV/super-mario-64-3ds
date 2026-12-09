@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/EstebanPdN/super-mario-64-3ds/releases/tag/v1.0">Download v1.0</a> ·
+  <a href="#download-and-installation">Download</a> ·
   <a href="https://estebanpdn.github.io/super-mario-64-ds.html#install">Data preparation guide</a> ·
   <a href="#features">Features</a> ·
   <a href="#documentation">Documentation</a> ·
@@ -18,12 +18,11 @@
 <p align="center">
   <a href="docs/COMPATIBILITY.md"><img src="docs/images/badges/status.svg" alt="Status: stable" height="22"></a>
   <a href="docs/COMPATIBILITY.md"><img src="docs/images/badges/platform.svg" alt="Target: Old and New Nintendo 3DS" height="22"></a>
-  <a href="https://github.com/EstebanPdN/super-mario-64-3ds/releases/tag/v1.0"><img src="docs/images/badges/version.svg" alt="Release v1.0" height="22"></a>
   <a href="LICENSE.md"><img src="docs/images/badges/license.svg" alt="Component-specific licenses" height="22"></a>
 </p>
 
 <p align="center">
-  <img src="docs/images/showcase-rounded.webp" alt="Super Mario 64 3DS v1.0 on a New Nintendo 3DS XL: Yoshi in front of Peach’s Castle on the upper screen and the castle grounds map on the touch screen" width="1200">
+  <img src="docs/images/showcase-rounded.webp" alt="Super Mario 64 3DS on a New Nintendo 3DS XL: Yoshi in front of Peach’s Castle on the upper screen and the castle grounds map on the touch screen" width="1200">
 </p>
 
 <p align="center">
@@ -38,10 +37,9 @@ A native Nintendo 3DS adaptation of **Super Mario 64 DS**, based on
 and [Tango’s decompilation](https://github.com/tangosdev/sm64ds-decomp), with
 analog movement, a touch interface and configurable camera and presentation.
 
-This project was developed with the help of [OpenAI Codex](https://openai.com/codex/). Learn more about the development process [here](AI_DEVELOPMENT.md).
+This project was developed with the help of [OpenAI Codex](https://openai.com/codex/) and [Claude Code](https://claude.com/product/claude-code). Learn more about the development process [here](AI_DEVELOPMENT.md).
 
-[**Download v1.0**](https://github.com/EstebanPdN/super-mario-64-3ds/releases/tag/v1.0). The first stable release runs
-on Old and New Nintendo 3DS: 30 FPS on Old 3DS and 60 FPS on New 3DS by
+Runs on Old and New Nintendo 3DS: 30 FPS on Old 3DS and 60 FPS on New 3DS by
 default, with stereoscopic 3D.
 
 ## Features
@@ -63,7 +61,9 @@ update also shows an interpolated image. This is not a claim of sustained
 60 FPS on either console model; see [compatibility and evidence](docs/COMPATIBILITY.md)
 and the [automatic test mode](docs/TEST_MODE.md) used to measure it.
 
-## Source and installation
+<a id="installation"></a>
+
+## Download and installation
 
 [**Installation and data preparation guide on Esteban’s Forge**](https://estebanpdn.github.io/super-mario-64-ds.html#install)
 
@@ -72,17 +72,12 @@ Use your own European Super Mario 64 DS dump (**ASMP, revision 0**).
 1. Open [Forge 3DS Converter](https://github.com/EstebanPdN/forge-3ds-converter/releases/latest)
    (1.5.0 or later), pick **Super Mario 64 DS** and your `.nds` file. It writes `data.sm64ds`.
 2. Copy `data.sm64ds` to `SD:/3ds/sm64ds/`.
-3. Install `Super-Mario-64-3DS-v1.0.cia` with FBI, or from Forge Store.
-
-> [!IMPORTANT]
-> **Coming from a beta?** Generate `data.sm64ds` again with Forge 3DS Converter 1.5.0
-> or later. Delete the old `prepared.sm64ds`, `mario.sm64ds`, `build142-data.bin` and
-> `native/` files from `SD:/3ds/sm64ds/`. v1.0 does not read them. Keep `user-test.sav`
-> and `settings.ini`: your saves and settings carry over.
+3. Download the CIA from the [latest release](https://github.com/EstebanPdN/super-mario-64-3ds/releases/latest) and install it with FBI,
+   or install the game from Forge Store.
 
 Launch the game, then touch the star on the lower screen to continue.
 
-Use `SHA256SUMS.txt` from the release to verify the downloads. Keep ROMs,
+Use `SHA256SUMS.txt` from the release to verify the download. Keep ROMs,
 generated data, firmware, saves and dumps private.
 
 The [build guide](docs/BUILDING.md) describes the public source reference and
@@ -158,7 +153,7 @@ process dumps and game data must remain private.
 - libsm64 and mkst/sm64-port contributors — the optional movement solver and reference logic.
 - devkitPro, libctru and Citro3D contributors — Nintendo 3DS development tools and libraries.
 - Nintendo — Super Mario 64 DS and original game content.
-- EstebanPdN — adaptation, interface, diagnostics and maintenance, with help from Codex.
+- EstebanPdN — adaptation, interface, diagnostics and maintenance, with help from Codex and Claude Code.
 
 See the [full credits](docs/legal/CREDITS.md) and
 [third-party notices](docs/legal/THIRD_PARTY_NOTICES.md).
