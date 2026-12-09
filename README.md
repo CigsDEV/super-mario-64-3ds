@@ -1,7 +1,6 @@
 <h1 align="center">Super Mario 64 3DS</h1>
 
 <p align="center">
-  <strong>Return to the castle. Take both screens with you.</strong><br>
   A native Super Mario 64 DS port for Nintendo 3DS.
 </p>
 
