@@ -21,6 +21,7 @@
 #include "lighting_palette.hpp"
 #include "native_quads.hpp"
 #include "captured_frame.hpp"
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>

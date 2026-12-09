@@ -1,6 +1,7 @@
 // Includes the production runtime so publication and input ordering are tested
 // together. The runner supplies only OS/UI-service stubs, never camera logic.
 #include "enhance_runtime.cpp"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 
